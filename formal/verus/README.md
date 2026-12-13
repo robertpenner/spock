@@ -83,7 +83,7 @@ Verified properties (28 obligations in `past_lower.rs`, 72 total across `past_lo
 
 Verifies the CTL branching-time model checker from [`crates/spock_engine/src/branch.rs`](../../crates/spock_engine/src/branch.rs) (`Check::{with_fair_cycles, reach_ranks, ranks, unary, truth, shortest, avoiding, failure, decide}`) against direct recursive CTL semantics (`reaches_in`, `reaches_any`, `reaches_bound`, `unary_satisfies`, `branch_satisfies`).
 
-Verified properties (64 obligations, 0 errors, 0 `assume` / `admit` / `external_body`):
+Verified properties (65 obligations, 0 errors, 0 `assume` / `admit` / `external_body`):
 
 1. **Exact EF & AF rank computation (`Check::ranks`, `Check::reach_ranks`)**
    - **EF mode (`all == false`)**: `ranks[s]` equals the exact minimum number of steps to reach `target` (or `NEVER = u32::MAX` iff `target` is unreachable from `s`), with `ranks[s] < num_states < NEVER` and overflow-free `ranks[t] + 1` proved via pigeonhole.
@@ -106,7 +106,7 @@ Verified properties (64 obligations, 0 errors, 0 `assume` / `admit` / `external_
 ### Proof Boundary (What Remains Outside Verus)
 
 - `past_product.rs` proves soundness, minimality, and completeness **relative to the supplied `Graph` and `initial` slice**. That the supplied graph is complete (no state/depth budget truncation, no POR, no COI dead-field projection), that state IDs preserve whole-state identity, and that `check_model` enforces model eligibility are outside the Verus proof (see `FINDINGS.md` §4).
-- `branch_ctl.rs` proves soundness, completeness, and witness/counterexample correctness **relative to the supplied `Graph` (duplicate-free, `num_states < u32::MAX`), its transpose `prev`, valid `initial` IDs, and the supplied `fair_states` mask** (computing `fair_states` via Tarjan SCC in `live.rs` is outside `branch_ctl.rs`).
+- `branch_ctl.rs` proves soundness, completeness, and witness/counterexample correctness **relative to the supplied post-normalization `Graph` (irreflexive / non-stuttering, duplicate-free, `num_states < u32::MAX`, matching `Graph::new` in `live.rs:73-89`), its transpose `prev`, valid `initial` IDs, an `atom` callback defined on the function IDs occurring in `formula` (`formula_uses_atom`), and the supplied `fair_states` mask** (computing `fair_states` via Tarjan SCC in `live.rs` is outside `branch_ctl.rs`).
 - These files are standalone Verus models that mirror `crates/spock_engine/src/past.rs`, `crates/spock_engine/src/past/lower.rs`, `crates/spock_engine/src/past/product.rs`, and `crates/spock_engine/src/branch.rs` rather than compiling the production crate directly; correspondence between the Rust crate and the Verus models is maintained by inspection.
 
 ### `FINDINGS.md`
@@ -125,6 +125,6 @@ verus --triggers-mode silent --rlimit 20 formal/verus/past_lower.rs
 # Verify past_product.rs + past_monitor.rs end-to-end (80 verified, 0 errors)
 verus --triggers-mode silent --rlimit 20 formal/verus/past_product.rs
 
-# Verify branch_ctl.rs standalone (64 verified, 0 errors)
+# Verify branch_ctl.rs standalone (65 verified, 0 errors)
 verus --triggers-mode silent --rlimit 20 formal/verus/branch_ctl.rs
 ```

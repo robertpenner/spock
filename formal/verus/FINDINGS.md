@@ -79,13 +79,13 @@ Severity scale:
 
 ## `crates/spock_engine/src/branch.rs` (`formal/verus/branch_ctl.rs`)
 
-### 8. `Check::ranks` universal (`AF`) admission requires duplicate-free adjacency lists and `states < u32::MAX` (Latent / Contract Risk)
-- **Location**: `crates/spock_engine/src/branch.rs:137-138`, `crates/spock_engine/src/branch.rs:169-203`
+### 8. `Check::ranks` universal (`AF`) countdown and `NEVER` sentinel assumptions (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/branch.rs:137-138`, `crates/spock_engine/src/branch.rs:169-203`, `crates/spock_engine/src/live.rs:73-89`, `crates/spock_engine/src/live.rs:130-136`
 - **Observation**:
-  1. When `all == true` (`AF` / `Inevitably`), `ranks` initializes `left[s] = self.next.successors(s).len()` and decrements `left[i] -= 1` once per predecessor edge `(s, t)` as each `t` is popped from the BFS queue. If `self.next` or its transpose `self.prev` ever contained duplicate edges `(s, t)`, `left[i]` would decrement twice for the same successor `t`, admitting `s` before all of its distinct successors were ranked.
-  2. `ranks` computes `ranks[i] = ranks[t as usize] + 1` and uses `NEVER = u32::MAX` as the unranked sentinel. If a graph had `u32::MAX` states and a simple path of length `u32::MAX - 1`, `ranks[t] + 1` would equal `NEVER` (aliasing a reachable state with unreachable) or wrap.
-- **Verification of current callers**: `Graph::new` (`crates/spock_engine/src/live.rs`) sorts and deduplicates adjacency lists, and `Check::new` builds `prev` by transposing `next`. In-memory state counts are also far below `u32::MAX`.
-- **Surfaced by**: Proving `ranks_exact` in `formal/verus/branch_ctl.rs` required `Graph::wf()` (no duplicate edges and `num_states < NEVER`) and `is_transpose(self.next, self.prev)`, from which pigeonhole (`ranks[u] <= queue_pos < num_states < NEVER`) proves both overflow freedom and `ranks[i] != NEVER`.
+  1. When `all == true` (`AF` / `Inevitably`), `ranks` initializes `left[s] = self.next.successors(s).len()` (counting outgoing edges) and decrements `left[i] -= 1` once per edge in `self.prev.successors(t)` as each `t` is popped. Because `Graph::reverse` (`live.rs:130-136`) copies every edge with matching multiplicity, duplicate edges in both `next` and `prev` stay balanced; the actual countdown risk is mismatched edge multiplicities between `next` and `prev` (e.g., deduplicated `next` paired with non-deduplicated `prev` or vice versa).
+  2. `ranks` computes `ranks[i] = ranks[t as usize] + 1` and uses `NEVER = u32::MAX` as the unranked sentinel. A chain of `u32::MAX` states has maximum finite rank `u32::MAX - 1 < NEVER`, so aliasing `NEVER` or wrapping requires `u32::MAX + 1` states (impossible with `u32` state IDs `0..u32::MAX`, though `ranks` takes a `usize`-indexed slice).
+- **Verification of current callers**: `Graph::new` (`crates/spock_engine/src/live.rs:73-89`) strips self-edges, sorts, and deduplicates adjacency lists, and `Graph::reverse` (`live.rs:130-136`) preserves edge multiplicity.
+- **Surfaced by**: Proving `ranks_exact` in `formal/verus/branch_ctl.rs` uses the sufficient preconditions `Graph::wf()` (irreflexive, duplicate-free adjacency, and `num_states < u32::MAX`) and `is_reverse_of`, from which pigeonhole (`ranks[u] <= queue_pos < num_states < NEVER`) proves both overflow freedom and `ranks[i] != NEVER`.
 
 ### 9. `Check::decide` and `Check::failure` index `ranks` / `truth` with `initial` state IDs without bounds checks (Latent / Contract Risk)
 - **Location**: `crates/spock_engine/src/branch.rs:277`, `crates/spock_engine/src/branch.rs:281`, `crates/spock_engine/src/branch.rs:312`, `crates/spock_engine/src/branch.rs:319`, `crates/spock_engine/src/branch.rs:324`

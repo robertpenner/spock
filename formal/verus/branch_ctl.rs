@@ -65,8 +65,10 @@ impl Graph {
         &&& self.adj@.len() == self.num_states
         &&& forall |s: int| 0 <= s < self.num_states ==> {
             &&& no_dups((#[trigger] self.adj@[s])@)
-            &&& forall |j: int| 0 <= j < self.adj@[s]@.len() ==>
-                (#[trigger] self.adj@[s]@[j] as int) < self.num_states
+            &&& forall |j: int| 0 <= j < self.adj@[s]@.len() ==> {
+                &&& (#[trigger] self.adj@[s]@[j] as int) < self.num_states
+                &&& self.adj@[s]@[j] as int != s
+            }
         }
     }
 
@@ -357,6 +359,105 @@ pub open spec fn branch_truth_seq(
     Seq::new(g.num_states as nat, |u: int|
         branch_satisfies(g, fair_states, formula, eval_atom, u)
     )
+}
+
+/// Whether atom function ID `f` occurs anywhere as a leaf in `formula`.
+pub open spec fn formula_uses_atom(formula: BranchFormula, f: u32) -> bool
+    decreases formula,
+{
+    match formula {
+        BranchFormula::State(id) => id == f,
+        BranchFormula::Not(p) | BranchFormula::Paths(_, p) => formula_uses_atom(*p, f),
+        BranchFormula::And(p, q)
+        | BranchFormula::Or(p, q)
+        | BranchFormula::Implies(p, q) => {
+            formula_uses_atom(*p, f) || formula_uses_atom(*q, f)
+        }
+    }
+}
+
+/// Full operator-specific counterexample contract for `Check::failure` and `Check::decide`.
+pub open spec fn failure_valid(
+    g: &Graph,
+    fair_states: Option<Seq<bool>>,
+    formula: BranchFormula,
+    eval_atom: spec_fn(u32, u32) -> bool,
+    initial: Seq<u32>,
+    f: Failure,
+) -> bool {
+    &&& valid_path(g, f.states@)
+    &&& exists |i: int| 0 <= i < initial.len()
+        && initial[i] == f.states@[0]
+        && !branch_satisfies(g, fair_states, formula, eval_atom, initial[i] as int)
+    &&& match formula {
+        BranchFormula::Paths(BranchOp::Always(k), p) => {
+            let bad = invert_seq(branch_truth_seq(g, fair_states, *p, eval_atom));
+            &&& f.end == End::Diagnostic
+            &&& bad[f.states@.last() as int]
+            &&& forall |i: int| 0 <= i < f.states@.len() - 1 ==> !bad[f.states@[i] as int]
+            &&& (k is Some ==> f.states@.len() - 1 <= k.unwrap() as nat)
+            &&& forall |m: int, d: nat|
+                0 <= m < initial.len() && d < f.states@.len() - 1 ==>
+                    !reaches_in(g, bad, false, initial[m] as int, d)
+        }
+        BranchFormula::Paths(BranchOp::Inevitably(k), p) => {
+            let p_seq = branch_truth_seq(g, fair_states, *p, eval_atom);
+            &&& forall |i: int| 0 <= i < f.states@.len() ==> !p_seq[f.states@[i] as int]
+            &&& match f.end {
+                End::Cycle(to) => (to as int) < f.states@.len()
+                    && g.has_edge(f.states@.last() as int, f.states@[to as int] as int),
+                End::Deadlock => g.adj@[f.states@.last() as int]@.len() == 0,
+                End::Diagnostic => k is Some
+                    && f.states@.len() == (k.unwrap() as nat) + 1,
+            }
+        }
+        _ => {
+            &&& f.end == End::Diagnostic
+            &&& f.states@.len() == 1
+        }
+    }
+}
+
+/// Full witness contract for `Check::decide` on `Possibly(k)` and `PossiblyFair(k)`.
+pub open spec fn witness_valid(
+    g: &Graph,
+    fair_states: Option<Seq<bool>>,
+    formula: BranchFormula,
+    eval_atom: spec_fn(u32, u32) -> bool,
+    initial: Seq<u32>,
+    kind: WitnessKind,
+    states: Seq<u32>,
+) -> bool {
+    match formula {
+        BranchFormula::Paths(op, p)
+            if matches!(op, BranchOp::Possibly(_) | BranchOp::PossiblyFair(_)) =>
+        {
+            let k = match op {
+                BranchOp::Possibly(k) | BranchOp::PossiblyFair(k) => k,
+                _ => None,
+            };
+            let eff = fair_target_seq(
+                branch_truth_seq(g, fair_states, *p, eval_atom),
+                fair_states,
+                matches!(op, BranchOp::PossiblyFair(_)),
+            );
+            &&& initial.len() > 0
+            &&& kind == if matches!(op, BranchOp::PossiblyFair(_)) {
+                WitnessKind::FairReachability
+            } else {
+                WitnessKind::Reachability
+            }
+            &&& valid_path(g, states)
+            &&& exists |i: int| 0 <= i < initial.len() && initial[i] == states[0]
+            &&& eff[states.last() as int]
+            &&& forall |i: int| 0 <= i < states.len() - 1 ==> !eff[states[i] as int]
+            &&& (k is Some ==> states.len() - 1 <= k.unwrap() as nat)
+            &&& forall |m: int, d: nat|
+                0 <= m < initial.len() && d < states.len() - 1 ==>
+                    !reaches_in(g, eff, false, initial[m] as int, d)
+        }
+        _ => false,
+    }
 }
 
 /// Direct CTL semantics of a unary path operator applied to state predicate `p`.
@@ -1682,9 +1783,12 @@ impl<'a> Check<'a> {
     ) -> (out: Vec<bool>)
         requires
             self.wf(),
-            forall |f: u32, s: u32| (s as int) < self.next.num_states ==> atom.requires((f, s)),
+            forall |f: u32, s: u32|
+                formula_uses_atom(*formula, f) && (s as int) < self.next.num_states ==>
+                    atom.requires((f, s)),
             forall |f: u32, s: u32, r: bool|
-                (s as int) < self.next.num_states && atom.ensures((f, s), r) ==> r == eval_atom@(f, s),
+                formula_uses_atom(*formula, f) && (s as int) < self.next.num_states
+                    && atom.ensures((f, s), r) ==> r == eval_atom@(f, s),
         ensures
             out@.len() == self.next.num_states,
             forall |s: int| 0 <= s < self.next.num_states ==>
@@ -1702,11 +1806,10 @@ impl<'a> Check<'a> {
                         n == self.next.num_states,
                         s <= n,
                         out@.len() == s,
-                        forall |ff: u32, ss: u32|
-                            (ss as int) < self.next.num_states ==> atom.requires((ff, ss)),
-                        forall |ff: u32, ss: u32, r: bool|
-                            (ss as int) < self.next.num_states && atom.ensures((ff, ss), r) ==>
-                                r == eval_atom@(ff, ss),
+                        forall |ss: u32| (ss as int) < self.next.num_states ==> atom.requires((*f, ss)),
+                        forall |ss: u32, r: bool|
+                            (ss as int) < self.next.num_states && atom.ensures((*f, ss), r) ==>
+                                r == eval_atom@(*f, ss),
                         forall |u: int| 0 <= u < s ==> out@[u] == eval_atom@(*f, u as u32),
                     decreases n - s,
                 {
@@ -2220,9 +2323,12 @@ impl<'a> Check<'a> {
         requires
             self.wf(),
             forall |i: int| 0 <= i < initial@.len() ==> (initial@[i] as int) < self.next.num_states,
-            forall |f: u32, s: u32| (s as int) < self.next.num_states ==> atom.requires((f, s)),
+            forall |f: u32, s: u32|
+                formula_uses_atom(*formula, f) && (s as int) < self.next.num_states ==>
+                    atom.requires((f, s)),
             forall |f: u32, s: u32, r: bool|
-                (s as int) < self.next.num_states && atom.ensures((f, s), r) ==> r == eval_atom@(f, s),
+                formula_uses_atom(*formula, f) && (s as int) < self.next.num_states
+                    && atom.ensures((f, s), r) ==> r == eval_atom@(f, s),
         ensures
             res is None <==> forall |i: int| 0 <= i < initial@.len() ==>
                 branch_satisfies(
@@ -2234,18 +2340,14 @@ impl<'a> Check<'a> {
                 ),
             match res {
                 None => true,
-                Some(f) => {
-                    &&& valid_path(self.next, f.states@)
-                    &&& exists |i: int| 0 <= i < initial@.len()
-                        && initial@[i] == f.states@[0]
-                        && !branch_satisfies(
-                            self.next,
-                            self.fair_seq(),
-                            *formula,
-                            eval_atom@,
-                            initial@[i] as int,
-                        )
-                }
+                Some(f) => failure_valid(
+                    self.next,
+                    self.fair_seq(),
+                    *formula,
+                    eval_atom@,
+                    initial@,
+                    f,
+                ),
             },
     {
         match formula {
@@ -2297,10 +2399,11 @@ impl<'a> Check<'a> {
                                     *formula,
                                     eval_atom@,
                                     initial@[j] as int,
-                                ),
+                                ) && !within_spec(ranks@[initial@[j] as int], *k),
                             Some(s) => (s as int) < self.next.num_states
                                 && ranks@[s as int] == best_rank
                                 && within_spec(ranks@[s as int], *k)
+                                && (forall |j: int| 0 <= j < i ==> best_rank <= ranks@[initial@[j] as int])
                                 && exists |j: int| 0 <= j < i && initial@[j] == s
                                     && !branch_satisfies(
                                         self.next,
@@ -2338,6 +2441,10 @@ impl<'a> Check<'a> {
                     None => None,
                     Some(s) => {
                         let states = self.shortest(s, Ghost(bad@), &ranks);
+                        proof {
+                            assert(p_seq =~= branch_truth_seq(self.next, self.fair_seq(), **p, eval_atom@));
+                            assert(bad@ =~= invert_seq(branch_truth_seq(self.next, self.fair_seq(), **p, eval_atom@)));
+                        }
                         Some(Failure { states, end: End::Diagnostic })
                     }
                 }
@@ -2399,6 +2506,10 @@ impl<'a> Check<'a> {
                 while i < initial.len()
                     invariant
                         self.wf(),
+                        !matches!(
+                            *formula,
+                            BranchFormula::Paths(BranchOp::Always(_) | BranchOp::Inevitably(_), _)
+                        ),
                         truth@.len() == self.next.num_states,
                         forall |u: int| 0 <= u < self.next.num_states ==>
                             truth@[u] == branch_satisfies(
@@ -2445,9 +2556,12 @@ impl<'a> Check<'a> {
         requires
             self.wf(),
             forall |i: int| 0 <= i < initial@.len() ==> (initial@[i] as int) < self.next.num_states,
-            forall |f: u32, s: u32| (s as int) < self.next.num_states ==> atom.requires((f, s)),
+            forall |f: u32, s: u32|
+                formula_uses_atom(*formula, f) && (s as int) < self.next.num_states ==>
+                    atom.requires((f, s)),
             forall |f: u32, s: u32, r: bool|
-                (s as int) < self.next.num_states && atom.ensures((f, s), r) ==> r == eval_atom@(f, s),
+                formula_uses_atom(*formula, f) && (s as int) < self.next.num_states
+                    && atom.ensures((f, s), r) ==> r == eval_atom@(f, s),
         ensures
             // Soundness and completeness: `Holds` or `Witness` iff every initial state satisfies `formula`.
             (!(decision is Fails) <==> forall |i: int| 0 <= i < initial@.len() ==>
@@ -2459,23 +2573,27 @@ impl<'a> Check<'a> {
                     initial@[i] as int,
                 )),
             match decision {
-                Decision::Holds => true,
-                Decision::Witness { kind: _, states } => {
-                    &&& valid_path(self.next, states@)
-                    &&& exists |i: int| 0 <= i < initial@.len() && initial@[i] == states@[0]
-                }
-                Decision::Fails(f) => {
-                    &&& valid_path(self.next, f.states@)
-                    &&& exists |i: int| 0 <= i < initial@.len()
-                        && initial@[i] == f.states@[0]
-                        && !branch_satisfies(
-                            self.next,
-                            self.fair_seq(),
-                            *formula,
-                            eval_atom@,
-                            initial@[i] as int,
-                        )
-                }
+                Decision::Holds => !(matches!(
+                    *formula,
+                    BranchFormula::Paths(BranchOp::Possibly(_) | BranchOp::PossiblyFair(_), _)
+                ) && initial@.len() > 0),
+                Decision::Witness { kind, states } => witness_valid(
+                    self.next,
+                    self.fair_seq(),
+                    *formula,
+                    eval_atom@,
+                    initial@,
+                    kind,
+                    states@,
+                ),
+                Decision::Fails(f) => failure_valid(
+                    self.next,
+                    self.fair_seq(),
+                    *formula,
+                    eval_atom@,
+                    initial@,
+                    f,
+                ),
             },
     {
         match formula {
@@ -2569,6 +2687,7 @@ impl<'a> Check<'a> {
                         (best as int) < self.next.num_states,
                         ranks@[best as int] == best_rank,
                         within_spec(best_rank, k),
+                        forall |m: int| 0 <= m < j ==> best_rank <= ranks@[initial@[m] as int],
                         exists |m: int| 0 <= m < j && initial@[m] == best,
                     decreases initial@.len() - j,
                 {
@@ -2586,6 +2705,14 @@ impl<'a> Check<'a> {
                     WitnessKind::Reachability
                 };
                 let states = self.shortest(best, Ghost(eff), &ranks);
+                proof {
+                    assert(p_seq =~= branch_truth_seq(self.next, self.fair_seq(), **p, eval_atom@));
+                    assert(eff =~= fair_target_seq(
+                        branch_truth_seq(self.next, self.fair_seq(), **p, eval_atom@),
+                        self.fair_seq(),
+                        matches!(op, BranchOp::PossiblyFair(_)),
+                    ));
+                }
                 Decision::Witness { kind, states }
             }
             _ => match self.failure(formula, initial, eval_atom, atom) {
