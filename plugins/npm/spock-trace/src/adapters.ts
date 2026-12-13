@@ -1,5 +1,5 @@
-import { SKIP, isPlainObject, sanitizeState, sanitizeValue } from "./sanitize.js";
-import { createTrace } from "./trace.js";
+import { SKIP, isPlainObject, sanitizeState, sanitizeValueAt } from "./sanitize.js";
+import { createGuardedTrace, createTrace } from "./trace.js";
 import type {
   ConsoleCapture,
   ConsoleCaptureOptions,
@@ -13,6 +13,22 @@ import type {
   TraceState,
   TraceTarget,
 } from "./types.js";
+
+const targetErrorSinks = new WeakMap<object, (err: unknown) => void>();
+
+/** @internal */
+export function registerTargetErrorSink(
+  target: object,
+  onError: (err: unknown) => void,
+): void {
+  targetErrorSinks.set(target, onError);
+}
+
+function reportTargetError(target: TraceTarget | undefined, err: unknown): void {
+  if (target !== undefined && (typeof target === "object" || typeof target === "function")) {
+    targetErrorSinks.get(target)?.(err);
+  }
+}
 
 function emitToTarget(target: TraceTarget, line: TraceLine): void {
   if (typeof target === "function") {
@@ -72,7 +88,7 @@ function isIgnoredFlatMetaKey(key: string, value: unknown): boolean {
 
 function sanitizeArgs(raw: unknown): TraceArgs | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const clean = sanitizeValue(raw);
+  const clean = sanitizeValueAt(raw, new Set(), "args");
   return Array.isArray(clean) ? clean : undefined;
 }
 
@@ -98,24 +114,27 @@ export function defaultRecordMapper(
   const fieldsEnabled = options?.fields !== false;
   const event = typeof record["event"] === "string" ? record["event"] : undefined;
   const action = typeof record["action"] === "string" ? record["action"] : undefined;
-  const rawState = isPlainObject(record["state"])
-    ? sanitizeState(record["state"])
-    : undefined;
+  const hasRawState = isPlainObject(record["state"]);
+  const rawState =
+    fieldsEnabled && hasRawState ? sanitizeState(record["state"]) : undefined;
 
-  let args: TraceArgs | undefined;
-  if (Array.isArray(record["args"])) {
-    args = sanitizeArgs(record["args"]);
-  } else if (record["arg"] !== undefined) {
-    const cleanArg = sanitizeValue(record["arg"]);
-    if (cleanArg !== SKIP) args = [cleanArg];
-  }
+  const collectArgs = (): TraceArgs | undefined => {
+    if (Array.isArray(record["args"])) {
+      return sanitizeArgs(record["args"]);
+    }
+    if (record["arg"] !== undefined) {
+      const cleanArg = sanitizeValueAt(record["arg"], new Set(), "arg");
+      if (cleanArg !== SKIP) return [cleanArg];
+    }
+    return undefined;
+  };
 
   const collectFlatState = (): TraceState => {
     if (!fieldsEnabled) return {};
     const flat: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(record)) {
       if (isIgnoredFlatMetaKey(k, v)) continue;
-      const clean = sanitizeValue(v);
+      const clean = sanitizeValueAt(v, new Set(), `state.${k}`);
       if (clean !== SKIP) {
         flat[k] = clean;
       }
@@ -135,6 +154,7 @@ export function defaultRecordMapper(
 
   const resolvedAction = action && action.length > 0 ? action : event && event.length > 0 ? event : undefined;
   if (resolvedAction !== undefined) {
+    const args = collectArgs();
     const state = fieldsEnabled ? (rawState ?? collectFlatState()) : {};
     const line: { action: string; args?: TraceArgs; state: TraceState } = {
       action: resolvedAction,
@@ -144,8 +164,8 @@ export function defaultRecordMapper(
     return line;
   }
 
-  if (rawState !== undefined) {
-    return { state: fieldsEnabled ? rawState : {} };
+  if (hasRawState) {
+    return { state: fieldsEnabled ? (rawState ?? {}) : {} };
   }
 
   return null;
@@ -263,7 +283,11 @@ function defaultMapOtelSpan(
       fieldKey = k.slice("spock.state.".length);
     }
     if (fieldKey !== undefined) {
-      const clean = sanitizeValue(v);
+      if (!fieldsEnabled) {
+        hasState = true;
+        continue;
+      }
+      const clean = sanitizeValueAt(v, new Set(), `state.${fieldKey}`);
       if (clean !== SKIP) {
         state[fieldKey] = clean;
         hasState = true;
@@ -271,21 +295,26 @@ function defaultMapOtelSpan(
     }
   }
 
-  let args: TraceArgs | undefined;
-  const rawArgs = attrs["spock.args"] ?? attrs["args"];
-  if (Array.isArray(rawArgs)) {
-    args = sanitizeArgs(rawArgs);
-  } else if (attrs["spock.arg"] !== undefined) {
-    const clean = sanitizeValue(attrs["spock.arg"]);
-    if (clean !== SKIP) args = [clean];
-  }
-
   const finalState = fieldsEnabled ? state : {};
 
   if (spockInit) {
     return { state: finalState };
   }
+
+  const collectArgs = (): TraceArgs | undefined => {
+    const rawArgs = attrs["spock.args"] ?? attrs["args"];
+    if (Array.isArray(rawArgs)) {
+      return sanitizeArgs(rawArgs);
+    }
+    if (attrs["spock.arg"] !== undefined) {
+      const clean = sanitizeValueAt(attrs["spock.arg"], new Set(), "arg");
+      if (clean !== SKIP) return [clean];
+    }
+    return undefined;
+  };
+
   if (spockAction !== undefined) {
+    const args = collectArgs();
     const line: { action: string; args?: TraceArgs; state: TraceState } = {
       action: spockAction,
       state: finalState,
@@ -294,6 +323,7 @@ function defaultMapOtelSpan(
     return line;
   }
   if (hasState) {
+    const args = collectArgs();
     const line: { action: string; args?: TraceArgs; state: TraceState } = {
       action: span.name,
       state: finalState,
@@ -311,12 +341,25 @@ function defaultMapOtelSpan(
 export function createOtelSpanProcessor(
   options?: OtelProcessorOptions | undefined,
 ): OtelSpanProcessor {
-  const trace = createTrace();
+  let hasCaptureError = false;
+  let captureError: unknown = undefined;
+  const target = options?.target;
+  const recordError = (err: unknown): void => {
+    if (!hasCaptureError) {
+      hasCaptureError = true;
+      captureError = err;
+    }
+    reportTargetError(target, err);
+  };
+  const trace = createGuardedTrace(() => {
+    if (hasCaptureError) {
+      throw captureError;
+    }
+  });
   const fieldsEnabled = options?.fields !== false;
   const mapSpan: RecordMapper<OtelReadableSpan> =
     options?.mapSpan ?? ((span) => defaultMapOtelSpan(span, fieldsEnabled));
   const mapEvent = options?.mapEvent;
-  const target = options?.target;
 
   const record = (line: TraceLine | null | undefined | void): void => {
     if (line === null || line === undefined) return;
@@ -329,16 +372,20 @@ export function createOtelSpanProcessor(
     trace,
     onStart(): void {},
     onEnd(span: OtelReadableSpan): void {
-      if (span.events !== undefined && span.events.length > 0) {
-        for (const ev of span.events) {
-          if (mapEvent !== undefined) {
-            record(mapEvent(ev, span));
-          } else if (ev.attributes !== undefined) {
-            record(defaultRecordMapper({ event: ev.name, ...ev.attributes }, { fields: fieldsEnabled }));
+      try {
+        if (span.events !== undefined && span.events.length > 0) {
+          for (const ev of span.events) {
+            if (mapEvent !== undefined) {
+              record(mapEvent(ev, span));
+            } else if (ev.attributes !== undefined) {
+              record(defaultRecordMapper({ event: ev.name, ...ev.attributes }, { fields: fieldsEnabled }));
+            }
           }
         }
+        record(mapSpan(span));
+      } catch (err) {
+        recordError(err);
       }
-      record(mapSpan(span));
     },
     async forceFlush(): Promise<void> {},
     async shutdown(): Promise<void> {},
