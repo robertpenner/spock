@@ -6,11 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
+  assertConforms,
   captureConsole,
+  checkTrace,
   createOtelSpanProcessor,
   createRecorder,
   defaultRecordMapper,
   expectConforms,
+  normalizeTraceInput,
   sanitizeState,
   sanitizeValue,
 } from "../dist/esm/index.js";
@@ -208,5 +211,64 @@ describe("spock-trace numeric sanitization (Bug #3)", () => {
     const actionOnlyProc = createOtelSpanProcessor({ fields: false });
     actionOnlyProc.onEnd({ name: "to_one", attributes: { "state.x": Number.NaN } });
     assert.deepEqual(actionOnlyProc.trace.lines(), [{ action: "to_one", state: {} }]);
+  });
+
+  test("top-level checkTrace/assertConforms/normalizeTraceInput surface diagnostics_channel and EventTarget errors", async () => {
+    const { dir, specPath } = createFloatSpec();
+    const channelName = `spock:sanitize-top:${Date.now()}:${Math.random()}`;
+    const ch = diagnosticsChannel.channel(channelName);
+    try {
+      const rec = createRecorder({ channel: channelName });
+      ch.publish({ event: "init", x: 0 });
+      ch.publish({ action: "to_one", x: 1 });
+      ch.publish({ action: "to_one", x: Number.NaN });
+      rec.close();
+
+      assert.throws(() => normalizeTraceInput(rec), RangeError);
+      assert.throws(() => rec.trace.toNdjson(), RangeError);
+      assert.throws(() => rec.trace.lines(), RangeError);
+      await assert.rejects(
+        () => checkTrace(rec, specPath, { model: "m", daemon: false }),
+        RangeError,
+      );
+      await assert.rejects(
+        () => assertConforms(rec, specPath, { model: "m", daemon: false }),
+        RangeError,
+      );
+
+      // EventTarget traps listener exceptions asynchronously; observeEmitter captures them.
+      const target = new EventTarget();
+      await assert.rejects(
+        () =>
+          expectConforms(specPath, "m", { daemon: false }, (r) => {
+            r.init({ x: 0 });
+            r.observeEmitter(target, ["to_one"]);
+            target.dispatchEvent(Object.assign(new Event("to_one"), { x: Number.NaN }));
+          }),
+        RangeError,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("logger bindings and child() stay intact in action-only (fields: false) mode", () => {
+    const rec = createRecorder({ fields: false });
+    const log = rec.logger({ bindings: { args: [42], ignoredBadState: Number.NaN } });
+    log.info({ action: "reserve" });
+    log.child({ action: "release" }).info({ msg: "done" });
+    assert.deepEqual(rec.trace.lines(), [
+      { action: "reserve", args: [42], state: {} },
+      { action: "release", args: [42], state: {} },
+    ]);
+    rec.close();
+
+    const recCustom = createRecorder({ fields: false });
+    const customLog = recCustom.logger({
+      mapper: (m) => ({ action: `${String(m.component)}_${String(m.op)}`, state: {} }),
+    });
+    customLog.child({ component: "auth" }).info({ op: "login" });
+    assert.deepEqual(recCustom.trace.lines(), [{ action: "auth_login", state: {} }]);
+    recCustom.close();
   });
 });

@@ -149,8 +149,10 @@ export function normalizeTraceInput(input: TraceInput): string {
 
 class TraceBuilder implements Trace {
   readonly #lines: TraceLine[] = [];
+  readonly #beforeRead: (() => void) | undefined;
 
-  constructor(initialState?: TraceState | undefined) {
+  constructor(initialState?: TraceState | undefined, beforeRead?: (() => void) | undefined) {
+    this.#beforeRead = beforeRead;
     if (initialState !== undefined) {
       this.init(initialState);
     }
@@ -190,6 +192,7 @@ class TraceBuilder implements Trace {
   }
 
   lines(): readonly TraceLine[] {
+    this.#beforeRead?.();
     return this.#lines.map((line, i) => validateTraceLine(line, i + 1));
   }
 
@@ -198,8 +201,14 @@ class TraceBuilder implements Trace {
   }
 
   toNdjson(): string {
+    this.#beforeRead?.();
     return toNdjson(this.#lines);
   }
+}
+
+/** @internal */
+export function createGuardedTrace(beforeRead: () => void): Trace {
+  return new TraceBuilder(undefined, beforeRead);
 }
 
 /** Create a new trace recorder, optionally recording the initial observed state immediately. */

@@ -8,7 +8,7 @@ import {
 } from "./adapters.js";
 import { assertConforms as runAssertConforms, checkTrace as runCheckTrace } from "./runner.js";
 import { isPlainObject, sanitizeState } from "./sanitize.js";
-import { createTrace } from "./trace.js";
+import { createGuardedTrace } from "./trace.js";
 import type {
   AsyncIsolationMode,
   ChannelMapper,
@@ -43,6 +43,7 @@ function attachEvent(
   emitter: EventSourceLike,
   event: string,
   listener: (...args: any[]) => void,
+  onAsyncError: (err: unknown) => void,
 ): () => void {
   if ("on" in emitter && typeof emitter.on === "function" && "off" in emitter && typeof emitter.off === "function") {
     emitter.on(event, listener);
@@ -67,9 +68,19 @@ function attachEvent(
     "removeEventListener" in emitter &&
     typeof emitter.removeEventListener === "function"
   ) {
-    emitter.addEventListener(event, listener);
+    // EventTarget.dispatchEvent traps listener exceptions and reports them
+    // asynchronously as uncaughtException. Capture them on the recorder so
+    // check()/assertConforms()/expectConforms() reject cleanly.
+    const guarded = (...args: any[]): void => {
+      try {
+        listener(...args);
+      } catch (err) {
+        onAsyncError(err);
+      }
+    };
+    emitter.addEventListener(event, guarded);
     return () => {
-      emitter.removeEventListener(event, listener);
+      emitter.removeEventListener(event, guarded);
     };
   }
   throw new TypeError(
@@ -83,11 +94,15 @@ class SpockRecorder implements Recorder {
   readonly #isolateAsync: AsyncIsolationMode;
   readonly #cleanups: Array<() => void> = [];
   #closed = false;
-  #channelError: unknown = undefined;
-  #hasChannelError = false;
+  #captureError: unknown = undefined;
+  #hasCaptureError = false;
 
   constructor(options?: RecorderOptions | undefined) {
-    this.trace = createTrace();
+    this.trace = createGuardedTrace(() => {
+      if (this.#hasCaptureError) {
+        throw this.#captureError;
+      }
+    });
     this.#actionsOnly = options?.fields === false;
     this.#isolateAsync = options?.isolateAsync ?? "auto";
 
@@ -163,6 +178,13 @@ class SpockRecorder implements Recorder {
     return active === undefined || active === this;
   }
 
+  #recordCaptureError(err: unknown): void {
+    if (!this.#hasCaptureError) {
+      this.#hasCaptureError = true;
+      this.#captureError = err;
+    }
+  }
+
   subscribeChannel(channelName: string, mapper?: ChannelMapper | undefined): () => void {
     const handler = (message: unknown, name: string | symbol): void => {
       if (!this.#shouldAcceptChannelEvent()) return;
@@ -184,11 +206,8 @@ class SpockRecorder implements Recorder {
       } catch (err) {
         // Node's diagnostics_channel.publish() traps subscriber exceptions and
         // rethrows them asynchronously as uncaughtException. Capture the first
-        // error so check()/assertConforms()/expectConforms() reject cleanly.
-        if (!this.#hasChannelError) {
-          this.#hasChannelError = true;
-          this.#channelError = err;
-        }
+        // error so trace reads and conformance checks reject cleanly.
+        this.#recordCaptureError(err);
       }
     };
 
@@ -278,7 +297,9 @@ class SpockRecorder implements Recorder {
             this.step(event, state);
           }
         };
-        unsubs.push(attachEvent(emitter, event, listener));
+        unsubs.push(
+          attachEvent(emitter, event, listener, (err) => this.#recordCaptureError(err)),
+        );
       }
     } else {
       for (const [event, handler] of Object.entries(handlersOrEvents)) {
@@ -289,7 +310,9 @@ class SpockRecorder implements Recorder {
             this.record(mapped);
           }
         };
-        unsubs.push(attachEvent(emitter, event, listener));
+        unsubs.push(
+          attachEvent(emitter, event, listener, (err) => this.#recordCaptureError(err)),
+        );
       }
     }
 
@@ -339,14 +362,18 @@ class SpockRecorder implements Recorder {
         error: emit,
         child(extra: TraceState): StructuredLogger {
           return makeLogger(
-            actionsOnly ? bindings : { ...bindings, ...sanitizeState(extra) },
+            actionsOnly ? { ...bindings, ...extra } : { ...bindings, ...sanitizeState(extra) },
           );
         },
       };
     };
 
     return makeLogger(
-      !actionsOnly && options?.bindings ? sanitizeState(options.bindings) : {},
+      options?.bindings
+        ? actionsOnly
+          ? { ...options.bindings }
+          : sanitizeState(options.bindings)
+        : {},
     );
   }
 
@@ -385,9 +412,6 @@ class SpockRecorder implements Recorder {
     spec: string,
     options?: ConformOptions | undefined,
   ): Promise<{ report: TraceReport; exitCode: number }> {
-    if (this.#hasChannelError) {
-      throw this.#channelError;
-    }
     const merged: ConformOptions =
       this.#actionsOnly && options?.fields === undefined
         ? { ...options, fields: false }
@@ -399,9 +423,6 @@ class SpockRecorder implements Recorder {
     spec: string,
     options?: ConformOptions | undefined,
   ): Promise<TraceReport> {
-    if (this.#hasChannelError) {
-      throw this.#channelError;
-    }
     const merged: ConformOptions =
       this.#actionsOnly && options?.fields === undefined
         ? { ...options, fields: false }
