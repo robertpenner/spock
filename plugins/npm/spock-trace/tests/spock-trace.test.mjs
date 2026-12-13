@@ -506,7 +506,7 @@ describe("spock-trace", () => {
     assert.equal(JSON.stringify({ negZero: clean.negZero }), '{"negZero":0}');
   });
 
-  test("characterization (#2): observeEmitter rejects unsafe integers instead of false-passing", async () => {
+  test("characterization (#2): observeEmitter rejects unsafe integers and JS -0 matches -0.0f64", async () => {
     const dir = mkdtempSync(join(tmpdir(), "spock-trace-float-char-"));
     const specPath = join(dir, "float_obs.spock");
     writeFileSync(

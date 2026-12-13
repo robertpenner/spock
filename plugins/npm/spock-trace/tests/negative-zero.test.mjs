@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
+import vm from "node:vm";
 import { DstEmitter } from "../dist/esm/dst.js";
 import {
   SpockConformanceError,
@@ -78,6 +79,7 @@ describe("spock-trace negative zero serialization (Bug #4)", () => {
 
       // EventEmitter observer path preserves -0 through sanitizeState + toNdjson.
       const emitter = new EventEmitter();
+      let recordedNdjson = "";
       const observed = await expectConforms(
         specPath,
         "m",
@@ -86,9 +88,33 @@ describe("spock-trace negative zero serialization (Bug #4)", () => {
           rec.init({ a: 0, b: 0, c: 0, d: 0, n: 0 });
           rec.observeEmitter(emitter, ["to_neg"]);
           emitter.emit("to_neg", { a: -0, b: -0, c: -0, d: -0, n: 0 });
+          recordedNdjson = rec.trace.toNdjson();
         },
       );
+      const observedLines = recordedNdjson.trim().split("\n");
+      assert.equal(observedLines.length, 2);
+      assert.equal(
+        observedLines[1],
+        '{"action":"to_neg","state":{"a":-0.0,"b":-0.0,"c":-0.0,"d":-0.0,"n":0}}',
+      );
       assert.equal(observed.outcome.kind, "matches");
+      assert.equal(observed.matched, 2);
+
+      // Integer boundary: JS -0 (e.g. `-4 % 2`) emits `-0.0`, which `spock trace`
+      // rejects on `Int` fields with exit 150 unless normalized (e.g. `v + 0`).
+      await assert.rejects(
+        () =>
+          expectConforms(specPath, "m", { daemon: false, partial: true }, (rec) => {
+            rec.init({ a: 0, b: 0, c: 0, d: 0, n: -4 % 2 });
+          }),
+        (err) => {
+          assert.ok(err instanceof SpockConformanceError);
+          assert.equal(err.exitCode, 150);
+          assert.equal(err.report.outcome.kind, "error");
+          assert.match(err.message, /expected a value of Int, found -0\.0/);
+          return true;
+        },
+      );
 
       // Divergence: observing -0 when spec expects +0.0 must fail with exit 14,
       // and the diagnostic summary must distinguish 0 from -0.0.
@@ -171,5 +197,87 @@ describe("spock-trace negative zero serialization (Bug #4)", () => {
       '{"state":{"x":-0.0,"y":0}}',
       '{"state":{"x":0,"y":-0.0}}',
     ]);
+  });
+
+  test("DstEmitter serializer matches JSON.stringify edge cases (mutating arrays, rawJSON, boxed primitives, toJSON)", () => {
+    const emitOne = (state) => {
+      const out = [];
+      new DstEmitter((line) => out.push(line)).init(state);
+      return out[0];
+    };
+
+    // Getter shrinking an array must emit valid JSON with nulls (not `[7,,]`).
+    const shrinking = [1, 2, 3];
+    Object.defineProperty(shrinking, "0", {
+      enumerable: true,
+      get() {
+        shrinking.length = 1;
+        return 7;
+      },
+    });
+    assert.equal(emitOne({ x: shrinking }), '{"state":{"x":[7,null,null]}}');
+
+    // Getter growing an array must only serialize the initial length.
+    const growing = [1, 2];
+    Object.defineProperty(growing, "0", {
+      enumerable: true,
+      get() {
+        growing.push(99);
+        return 5;
+      },
+    });
+    assert.equal(emitOne({ x: growing }), '{"state":{"x":[5,2]}}');
+
+    // JSON.rawJSON (Node 22+) emits the raw token directly, including when returned from toJSON.
+    if (typeof JSON.rawJSON === "function") {
+      assert.equal(
+        emitOne({ x: JSON.rawJSON("9007199254740993") }),
+        '{"state":{"x":9007199254740993}}',
+      );
+      assert.equal(
+        emitOne({ x: { toJSON: () => JSON.rawJSON("123") } }),
+        '{"state":{"x":123}}',
+      );
+    }
+
+    // Cross-realm and overridden boxed primitives match ECMA-262 SerializeJSONProperty.
+    assert.equal(emitOne({ x: vm.runInNewContext("new Number(7)") }), '{"state":{"x":7}}');
+    assert.equal(emitOne({ x: vm.runInNewContext("new Number(-0)") }), '{"state":{"x":-0.0}}');
+    assert.equal(emitOne({ x: vm.runInNewContext('new String("hi")') }), '{"state":{"x":"hi"}}');
+    assert.equal(emitOne({ x: vm.runInNewContext("new Boolean(false)") }), '{"state":{"x":false}}');
+    assert.equal(
+      emitOne({ x: Object.assign(new Boolean(false), { valueOf: () => true }) }),
+      '{"state":{"x":false}}',
+    );
+    assert.equal(
+      emitOne({ x: Object.assign(new Number(1), { valueOf: () => 99 }) }),
+      '{"state":{"x":99}}',
+    );
+    assert.equal(
+      emitOne({ x: Object.assign(new String("a"), { toString: () => "b" }) }),
+      '{"state":{"x":"b"}}',
+    );
+    assert.throws(() => emitOne({ x: Object(1n) }), TypeError);
+    assert.throws(() => emitOne({ x: vm.runInNewContext("Object(1n)") }), TypeError);
+
+    // Callable toJSON with shadowed `call` property still works via Reflect.apply.
+    const shadowedToJson = Object.assign(() => "ok", { call: undefined });
+    assert.equal(emitOne({ x: { toJSON: shadowedToJson } }), '{"state":{"x":"ok"}}');
+
+    // BigInt.prototype.toJSON receives the actual property key (and does not recurse into JSON.stringify).
+    const prevBigIntToJson = BigInt.prototype.toJSON;
+    BigInt.prototype.toJSON = function (key) {
+      return `${key}:${this.toString()}`;
+    };
+    try {
+      assert.equal(emitOne({ x: 1n }), '{"state":{"x":"x:1"}}');
+      assert.equal(emitOne({ x: Object(2n) }), '{"state":{"x":"x:2"}}');
+    } finally {
+      if (prevBigIntToJson === undefined) {
+        delete BigInt.prototype.toJSON;
+      } else {
+        BigInt.prototype.toJSON = prevBigIntToJson;
+      }
+    }
   });
 });
