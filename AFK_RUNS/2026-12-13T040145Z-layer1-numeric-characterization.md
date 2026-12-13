@@ -12,7 +12,7 @@
 
 **Execution:** sequential.
 
-**Verified integration head:** `b8fab14` (Slices 1–3 `#2`, `#3`, `#4` integrated and verified).
+**Verified integration head:** `e7037dc` (Slices 1–4 `#2`, `#3`, `#4`, `#5` integrated and verified).
 
 ### Slice progress
 
@@ -21,7 +21,7 @@
 | #2 | JS trace sanitizer drops & signed-zero mismatch | integrated/verified | | `40d2b6d` | `npm run typecheck` (exit 0); `npm test` in `plugins/npm/spock-trace` (20 passed, 0 failed) |
 | #3 | Trace JSON signed-zero rejection & f16/f8 double rounding | integrated/verified | | `efd59bc` | `cargo test -p spock_ir -p spock_report -p spock_types --lib` (26 passed, 0 failed); full `--no-fail-fast` (149 passed, 2 pre-existing `specs/ddmin.spock` failures in `spock_types/tests/lower.rs`) |
 | #4 | SMT `ToInt` refusal, `Rational` overflow divergence & Maxim binary64 baselines | integrated/verified | | `b8fab14` | `cargo test -p spock_smt --test hof_float_text_soundness` (14 passed, 0 failed on Z3 4.8.12; cvc5 not installed) |
-| #5 | SMT `parse_float` decoding gaps & missing width validation | ready | | | |
+| #5 | SMT `parse_float` decoding gaps & missing width validation | integrated/verified | | `e7037dc` | `cargo test -p spock_smt --lib` (20 passed, 0 failed, including 4 new `decode::tests` covering 21 live Z3 float witnesses); full `cargo test --no-fail-fast -p spock_smt` (105 passed, 10 pre-existing Z3 4.8.12 failures in `optimization_proofs`, `oracles`, `prove_and_symbolic`) |
 
 ### Verification evidence
 
@@ -38,6 +38,9 @@
   - Note: `cargo-clippy` is not installed in the container toolchain.
 - Slice 3 (`#4`, `b8fab14`):
   - `cargo test -p spock_smt --test hof_float_text_soundness` — 14 passed, 0 failed (10.64s, Z3 4.8.12; `cvc5` not installed so `solvers()` ran Z3).
+- Slice 4 (`#5`, `e7037dc`):
+  - `cargo test -p spock_smt --lib` — 20 passed, 0 failed (0.20s; adds 4 tests in `decode::tests` covering supported SMT float forms, rejected `(_ bvN W)` and `to_fp` forms, silent width/sign-width corruption, and live Z3 `(get-value ...)` float model capture across 21 witnesses for `f16`/`f32`/`f64`).
+  - `cargo test --no-fail-fast -p spock_smt` — 105 passed, 10 pre-existing failures on Z3 4.8.12 (`crates/spock_smt/tests/optimization_proofs.rs`: 1 timeout; `crates/spock_smt/tests/oracles.rs`: 1 `incomplete (theory array)`; `crates/spock_smt/tests/prove_and_symbolic.rs`: 8 failures). All targeted targets (`--lib`: 20/20, `hof_float_text_soundness`: 14/14, `any_arms`: 1/1, `bitvec_eligibility`: 1/1, `nat`: 9/9, `probability_eligibility`: 1/1, `progress`: 7/7) passed with 0 failures.
 
 ### Recovery
 
