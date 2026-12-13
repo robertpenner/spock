@@ -75,3 +75,31 @@ Severity scale:
 - **Observation**: `Properties::lower` constructs the plan with `MonitorPlan::new(nodes, &roots).map_err(|err| Error::new(format!("invalid past monitor plan: {err:?}")).at(program.model.span))?`.
 - **Verification**: Proved unreachable in `formal/verus/past_lower.rs` (`lower_properties` discharges the `Err(_)` branch with `unreached()`): for modeled lowering outputs satisfying the node/leaf capacity preconditions, postorder lowering preserves `dag_valid(nodes@)` and every pushed root satisfies `root.0 < nodes@.len()`, which matches the exact `Ok` biconditional proved for `MonitorPlan::new` in `past_monitor.rs`.
 
+---
+
+## `crates/spock_engine/src/branch.rs` (`formal/verus/branch_ctl.rs`)
+
+### 8. `Check::ranks` universal (`AF`) admission requires duplicate-free adjacency lists and `states < u32::MAX` (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/branch.rs:137-138`, `crates/spock_engine/src/branch.rs:169-203`
+- **Observation**:
+  1. When `all == true` (`AF` / `Inevitably`), `ranks` initializes `left[s] = self.next.successors(s).len()` and decrements `left[i] -= 1` once per predecessor edge `(s, t)` as each `t` is popped from the BFS queue. If `self.next` or its transpose `self.prev` ever contained duplicate edges `(s, t)`, `left[i]` would decrement twice for the same successor `t`, admitting `s` before all of its distinct successors were ranked.
+  2. `ranks` computes `ranks[i] = ranks[t as usize] + 1` and uses `NEVER = u32::MAX` as the unranked sentinel. If a graph had `u32::MAX` states and a simple path of length `u32::MAX - 1`, `ranks[t] + 1` would equal `NEVER` (aliasing a reachable state with unreachable) or wrap.
+- **Verification of current callers**: `Graph::new` (`crates/spock_engine/src/live.rs`) sorts and deduplicates adjacency lists, and `Check::new` builds `prev` by transposing `next`. In-memory state counts are also far below `u32::MAX`.
+- **Surfaced by**: Proving `ranks_exact` in `formal/verus/branch_ctl.rs` required `Graph::wf()` (no duplicate edges and `num_states < NEVER`) and `is_transpose(self.next, self.prev)`, from which pigeonhole (`ranks[u] <= queue_pos < num_states < NEVER`) proves both overflow freedom and `ranks[i] != NEVER`.
+
+### 9. `Check::decide` and `Check::failure` index `ranks` / `truth` with `initial` state IDs without bounds checks (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/branch.rs:277`, `crates/spock_engine/src/branch.rs:281`, `crates/spock_engine/src/branch.rs:312`, `crates/spock_engine/src/branch.rs:319`, `crates/spock_engine/src/branch.rs:324`
+- **Observation**: Unlike `past::product::check` (which explicitly checks `initial` bounds and returns an error), `Check::decide` and `Check::failure` index `ranks[s as usize]` and `truth[s as usize]` directly for every `s` in `initial`.
+- **Consequence**: Passing an out-of-bounds state ID in `initial` panics with an index-out-of-bounds error. Safe under current callers (`search.rs` constructs `initial` from IDs interned into the same `Graph`).
+- **Surfaced by**: Proving `Check::decide` and `Check::failure` in `formal/verus/branch_ctl.rs` required `forall |i| initial@[i] < self.next.num_states` as an explicit precondition.
+
+### 10. `.expect(...)` panics in `Check::shortest` and `Check::avoiding` are unreachable (Verified Invariant)
+- **Location**: `crates/spock_engine/src/branch.rs:262`, `crates/spock_engine/src/branch.rs:350`
+- **Observation**:
+  - `Check::shortest` unwraps `.expect("a step toward a ranked target")` when descending from `ranks[s]` to `ranks[s] - 1`.
+  - `Check::avoiding` unwraps `.expect("a step that avoids the AF goal within the remaining budget")` when stepping from a state with `!within(ranks[s], budget)` to a successor with `!within(ranks[t], next_budget)`.
+- **Verification**: Both `.expect(...)` branches are proved unreachable (`unreached()`) in `formal/verus/branch_ctl.rs`:
+  - `ranks_exact` guarantees that every state `s` with `0 < ranks[s] < NEVER` in EF mode has at least one successor `t` with `ranks[t] == ranks[s] - 1`.
+  - `ranks_exact` in AF mode guarantees that if every successor of a non-deadlock state `s` satisfied `within(ranks[t], next_budget)`, then `ranks[s]` would satisfy `within(ranks[s], budget)`, contradicting the loop invariant.
+
+
