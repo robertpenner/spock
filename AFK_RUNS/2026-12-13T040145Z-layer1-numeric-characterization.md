@@ -12,7 +12,7 @@
 
 **Execution:** sequential.
 
-**Verified integration head:** `efd59bc` (Slices 1–2 `#2`, `#3` integrated and verified).
+**Verified integration head:** `b8fab14` (Slices 1–3 `#2`, `#3`, `#4` integrated and verified).
 
 ### Slice progress
 
@@ -20,7 +20,7 @@
 | --- | --- | --- | --- | --- | --- |
 | #2 | JS trace sanitizer drops & signed-zero mismatch | integrated/verified | | `40d2b6d` | `npm run typecheck` (exit 0); `npm test` in `plugins/npm/spock-trace` (20 passed, 0 failed) |
 | #3 | Trace JSON signed-zero rejection & f16/f8 double rounding | integrated/verified | | `efd59bc` | `cargo test -p spock_ir -p spock_report -p spock_types --lib` (26 passed, 0 failed); full `--no-fail-fast` (149 passed, 2 pre-existing `specs/ddmin.spock` failures in `spock_types/tests/lower.rs`) |
-| #4 | SMT `ToInt` refusal, `Rational` overflow divergence & Maxim binary64 baselines | ready | | | |
+| #4 | SMT `ToInt` refusal, `Rational` overflow divergence & Maxim binary64 baselines | integrated/verified | | `b8fab14` | `cargo test -p spock_smt --test hof_float_text_soundness` (14 passed, 0 failed on Z3 4.8.12; cvc5 not installed) |
 | #5 | SMT `parse_float` decoding gaps & missing width validation | ready | | | |
 
 ### Verification evidence
@@ -36,6 +36,8 @@
   - `cargo test -p spock_ir -p spock_report -p spock_types --lib` — 26 passed, 0 failed (16 `spock_ir`, 6 `spock_report`, 4 `spock_types`).
   - `cargo test --no-fail-fast -p spock_ir -p spock_report -p spock_types` — 149 passed, 2 pre-existing failures in `crates/spock_types/tests/lower.rs` (`every_spec_line_fits_in_100_columns` on `specs/ddmin.spock:47`, `every_model_of_every_spec_lowers` on `specs/ddmin.spock:577` from upstream commit `7adc6f6`).
   - Note: `cargo-clippy` is not installed in the container toolchain.
+- Slice 3 (`#4`, `b8fab14`):
+  - `cargo test -p spock_smt --test hof_float_text_soundness` — 14 passed, 0 failed (10.64s, Z3 4.8.12; `cvc5` not installed so `solvers()` ran Z3).
 
 ### Recovery
 
