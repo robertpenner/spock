@@ -55,10 +55,34 @@ Verified properties (36 obligations in `past_product.rs`, 80 total across both m
    - `Err(ProductError::AtomError(e))` is witnessed by `atom_error_witness`: `atom(st, &a)` returned `Err(e)` for some valid state `st < graph.num_states` and some `Node::Atom(a)` in `plan`.
    - `Err(ProductError::ProductLimitExceeded(lim))` implies `lim == limit`, and `Product::discover` returns it only when `nodes.len() >= limit`.
 
+### `past_lower.rs`
+
+Verifies AST-to-DAG lowering and property validation from [`crates/spock_engine/src/past/lower.rs`](../../crates/spock_engine/src/past/lower.rs), [`crates/spock_ir/src/past.rs`](../../crates/spock_ir/src/past.rs), and [`crates/spock_ir/src/probability.rs`](../../crates/spock_ir/src/probability.rs) (`PastFormula`, all `Temporal` constructors, `Temporal::past_safety`, `Temporal::contains_past`, `check_depth`, `check_predicates`, `AtomTable`, `lower_formula`, `lower_properties`), importing `past_monitor.rs` and composing with its verified `MonitorPlan::new` and `satisfies_at` specs.
+
+Verified properties (28 obligations in `past_lower.rs`, 72 total across `past_lower.rs` + `past_monitor.rs`, 0 errors, 0 `assume` / `admit` / `external_body`), assuming `total_past_nodes <= usize::MAX` and `total_past_leaves <= u32::MAX`:
+
+1. **Exact AST-to-DAG trace semantic preservation (`lower_formula`, `lower_properties`)**
+   - Every lowered root node `r` evaluates via `MonitorPlan`'s `satisfies_at` to the exact same boolean value as direct recursive `formula_satisfies_at` over the source `PastFormula` AST on every finite trace and every index `0 <= i < trace.len()`.
+   - Lowering multiple `always(pure-past)` properties into one shared DAG preserves all previously lowered roots' semantics (`lemma_node_matches_formula_extend`) and preserves source property ordering (`prop_indices` strictly increasing).
+
+2. **`MonitorPlan::new` error path unreachable**
+   - Postorder lowering maintains `dag_valid(nodes@)` and `root.0 < nodes@.len()`, discharging the `Err(_)` arm of `MonitorPlan::new(nodes, &roots)` with `vstd::pervasive::unreached()` (matching the `.map_err(...)?` return at `crates/spock_engine/src/past/lower.rs:51-54`).
+
+3. **Exact validation & eligibility biconditional**
+   - Models all `Temporal` constructors (`State`, `Step`, `Branch`, `Probability`, `Not`, `Always`, `Eventually`, `Any`, `All`, `Implies`, `LeadsTo`, variadic `And`/`Or`, `Past`) and all three validation checks in `Properties::lower`:
+     - `Err(LowerError::InvalidPastPlacement(p))` when `props[p]` contains `Past` outside top-level `Always(Past(_))`.
+     - `Err(LowerError::DepthExceeded(p))` when an `Always(Past(tree))` property exceeds `depth_limit` (`128` native / `32` wasm).
+     - `Err(LowerError::InvalidPredicate(p))` when an `Always(Past(tree))` property within `depth_limit` references a leaf failing `is_valid_pred`.
+   - `lower_properties` returns `Err` if and only if some property fails one of those checks; on `Ok(lowered)`, `lowered.plan.is_some()` holds if and only if at least one property matches `Always(Past(_))`, and every such property appears as a root in `lowered.plan`.
+
+4. **Exact first-occurrence predicate deduplication (`AtomTable`)**
+   - `AtomTable::intern` leaves `predicates` unchanged on hit and appends `fn_id` on miss (`dedup_push_one`).
+   - `lower_properties` produces the exact first-occurrence deduplicated leaf sequence (`expected_predicates`), ensuring no extraneous predicates are ever evaluated, while keeping all `Node::Atom` indices in bounds.
+
 ### Proof Boundary (What Remains Outside Verus)
 
 - `past_product.rs` proves soundness, minimality, and completeness **relative to the supplied `Graph` and `initial` slice**. That the supplied graph is complete (no state/depth budget truncation, no POR, no COI dead-field projection), that state IDs preserve whole-state identity, and that `check_model` enforces model eligibility are outside the Verus proof (see `FINDINGS.md` §4).
-- These files are standalone Verus models that mirror `crates/spock_engine/src/past.rs` and `crates/spock_engine/src/past/product.rs` rather than compiling the production crate directly; correspondence between the Rust crate and the Verus models is maintained by inspection.
+- These files are standalone Verus models that mirror `crates/spock_engine/src/past.rs`, `crates/spock_engine/src/past/lower.rs`, and `crates/spock_engine/src/past/product.rs` rather than compiling the production crate directly; correspondence between the Rust crate and the Verus models is maintained by inspection.
 
 ### `FINDINGS.md`
 
@@ -69,6 +93,9 @@ Running log of potential bugs, unchecked preconditions, and specification or tes
 ```bash
 # Verify past_monitor.rs standalone (44 verified, 0 errors)
 verus --triggers-mode silent formal/verus/past_monitor.rs
+
+# Verify past_lower.rs + past_monitor.rs end-to-end (72 verified, 0 errors)
+verus --triggers-mode silent --rlimit 20 formal/verus/past_lower.rs
 
 # Verify past_product.rs + past_monitor.rs end-to-end (80 verified, 0 errors)
 verus --triggers-mode silent --rlimit 20 formal/verus/past_product.rs
