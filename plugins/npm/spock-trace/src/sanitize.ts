@@ -26,7 +26,7 @@ export function sanitizeValueAt(value: unknown, seen: Set<object>, path: string)
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
       throw new RangeError(
-        `spock-trace: ${path} is ${String(value)} (JSON.stringify would encode it as null and spock trace treats null as a wildcard)`,
+        `spock-trace: ${path} is ${String(value)} (non-finite numbers cannot be represented in JSON; JSON.stringify encodes them as null)`,
       );
     }
     if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
@@ -70,17 +70,19 @@ export function sanitizeValueAt(value: unknown, seen: Set<object>, path: string)
   if (value instanceof Set) {
     seen.add(value);
     try {
+      let hasSkipped = false;
       const out: unknown[] = [];
       let index = 0;
       for (const item of value) {
         const clean = sanitizeValueAt(item, seen, `${path}[${index}]`);
         if (clean === SKIP) {
-          return SKIP;
+          hasSkipped = true;
+        } else if (!hasSkipped) {
+          out.push(clean);
         }
-        out.push(clean);
         index += 1;
       }
-      return out;
+      return hasSkipped ? SKIP : out;
     } finally {
       seen.delete(value);
     }
@@ -104,18 +106,21 @@ export function sanitizeValueAt(value: unknown, seen: Set<object>, path: string)
   if (Array.isArray(value)) {
     seen.add(value);
     try {
+      let hasSkipped = false;
       const out: unknown[] = [];
       for (let i = 0; i < value.length; i += 1) {
         if (!(i in value)) {
-          return SKIP;
+          hasSkipped = true;
+          continue;
         }
         const clean = sanitizeValueAt(value[i], seen, `${path}[${i}]`);
         if (clean === SKIP) {
-          return SKIP;
+          hasSkipped = true;
+        } else if (!hasSkipped) {
+          out.push(clean);
         }
-        out.push(clean);
       }
-      return out;
+      return hasSkipped ? SKIP : out;
     } finally {
       seen.delete(value);
     }

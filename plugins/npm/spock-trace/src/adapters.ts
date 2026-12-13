@@ -1,5 +1,5 @@
 import { SKIP, isPlainObject, sanitizeState, sanitizeValueAt } from "./sanitize.js";
-import { createTrace } from "./trace.js";
+import { createGuardedTrace, createTrace } from "./trace.js";
 import type {
   ConsoleCapture,
   ConsoleCaptureOptions,
@@ -13,6 +13,22 @@ import type {
   TraceState,
   TraceTarget,
 } from "./types.js";
+
+const targetErrorSinks = new WeakMap<object, (err: unknown) => void>();
+
+/** @internal */
+export function registerTargetErrorSink(
+  target: object,
+  onError: (err: unknown) => void,
+): void {
+  targetErrorSinks.set(target, onError);
+}
+
+function reportTargetError(target: TraceTarget | undefined, err: unknown): void {
+  if (target !== undefined && (typeof target === "object" || typeof target === "function")) {
+    targetErrorSinks.get(target)?.(err);
+  }
+}
 
 function emitToTarget(target: TraceTarget, line: TraceLine): void {
   if (typeof target === "function") {
@@ -325,12 +341,25 @@ function defaultMapOtelSpan(
 export function createOtelSpanProcessor(
   options?: OtelProcessorOptions | undefined,
 ): OtelSpanProcessor {
-  const trace = createTrace();
+  let hasCaptureError = false;
+  let captureError: unknown = undefined;
+  const target = options?.target;
+  const recordError = (err: unknown): void => {
+    if (!hasCaptureError) {
+      hasCaptureError = true;
+      captureError = err;
+    }
+    reportTargetError(target, err);
+  };
+  const trace = createGuardedTrace(() => {
+    if (hasCaptureError) {
+      throw captureError;
+    }
+  });
   const fieldsEnabled = options?.fields !== false;
   const mapSpan: RecordMapper<OtelReadableSpan> =
     options?.mapSpan ?? ((span) => defaultMapOtelSpan(span, fieldsEnabled));
   const mapEvent = options?.mapEvent;
-  const target = options?.target;
 
   const record = (line: TraceLine | null | undefined | void): void => {
     if (line === null || line === undefined) return;
@@ -343,16 +372,20 @@ export function createOtelSpanProcessor(
     trace,
     onStart(): void {},
     onEnd(span: OtelReadableSpan): void {
-      if (span.events !== undefined && span.events.length > 0) {
-        for (const ev of span.events) {
-          if (mapEvent !== undefined) {
-            record(mapEvent(ev, span));
-          } else if (ev.attributes !== undefined) {
-            record(defaultRecordMapper({ event: ev.name, ...ev.attributes }, { fields: fieldsEnabled }));
+      try {
+        if (span.events !== undefined && span.events.length > 0) {
+          for (const ev of span.events) {
+            if (mapEvent !== undefined) {
+              record(mapEvent(ev, span));
+            } else if (ev.attributes !== undefined) {
+              record(defaultRecordMapper({ event: ev.name, ...ev.attributes }, { fields: fieldsEnabled }));
+            }
           }
         }
+        record(mapSpan(span));
+      } catch (err) {
+        recordError(err);
       }
-      record(mapSpan(span));
     },
     async forceFlush(): Promise<void> {},
     async shutdown(): Promise<void> {},

@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { MessageChannel } from "node:worker_threads";
 import {
   assertConforms,
   captureConsole,
@@ -62,6 +63,13 @@ describe("spock-trace numeric sanitization (Bug #3)", () => {
       );
     }
 
+    // Non-finite error messages name the path and JSON.stringify behavior without
+    // claiming that spock trace treats null as a wildcard.
+    assert.throws(
+      () => sanitizeState({ x: Number.NaN }),
+      (err) => err instanceof RangeError && /state\.x/.test(err.message) && !/wildcard/i.test(err.message),
+    );
+
     // Nested plain objects, arrays, Maps, and Sets also reject loudly instead of dropping.
     assert.throws(
       () => sanitizeState({ nested: { x: Number.NaN } }),
@@ -78,6 +86,26 @@ describe("spock-trace numeric sanitization (Bug #3)", () => {
     assert.throws(
       () => sanitizeState({ tags: new Set([1, Number.NaN]) }),
       (err) => err instanceof RangeError && /state\.tags\[1\]/.test(err.message),
+    );
+
+    // Skipped elements or sparse holes earlier in an Array or Set must not hide a
+    // subsequent invalid number.
+    assert.throws(
+      () => sanitizeState({ x: [undefined, Number.NaN] }),
+      (err) => err instanceof RangeError && /state\.x\[1\]/.test(err.message),
+    );
+    assert.throws(
+      () => sanitizeState({ x: [Number.NaN, undefined] }),
+      (err) => err instanceof RangeError && /state\.x\[0\]/.test(err.message),
+    );
+    // eslint-disable-next-line no-sparse-arrays
+    assert.throws(
+      () => sanitizeState({ x: [, Number.POSITIVE_INFINITY] }),
+      (err) => err instanceof RangeError && /state\.x\[1\]/.test(err.message),
+    );
+    assert.throws(
+      () => sanitizeState({ x: new Set([undefined, 1e20]) }),
+      (err) => err instanceof RangeError && /state\.x\[1\]/.test(err.message),
     );
 
     // Caller-supplied seen Set must not retain stale entries after throwing RangeError.
@@ -177,11 +205,23 @@ describe("spock-trace numeric sanitization (Bug #3)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // logger + child bindings
+    // logger + child bindings: bad state in child bindings throws on Spock emit,
+    // while ignored metadata (such as nanosecond epoch `time`) is spared.
     const rec = createRecorder();
-    const log = rec.logger();
+    const log = rec.logger({ bindings: { time: 1.75e18 } });
+    log.info({ action: "to_one", x: 1 });
+    assert.deepEqual(rec.trace.lines(), [{ action: "to_one", state: { x: 1 } }]);
     assert.throws(() => log.info({ x: 1e20 }, "to_one"), RangeError);
-    assert.throws(() => log.child({ x: Number.NaN }), RangeError);
+    const badChild = log.child({ x: Number.NaN });
+    // Unrelated structured log does not throw; Spock log using the bound bad state throws RangeError.
+    badChild.info({ msg: "unrelated structured log" });
+    assert.throws(() => badChild.info({ action: "to_one" }), RangeError);
+    // Overriding the bound bad field in a deeper child succeeds cleanly.
+    badChild.child({ x: 1 }).info({ action: "to_one" });
+    assert.deepEqual(rec.trace.lines(), [
+      { action: "to_one", state: { x: 1 } },
+      { action: "to_one", state: { x: 1 } },
+    ]);
     rec.close();
 
     // captureConsole
@@ -192,20 +232,41 @@ describe("spock-trace numeric sanitization (Bug #3)", () => {
       cap.restore();
     }
 
-    // otelSpanProcessor
+    // otelSpanProcessor: onEnd never throws synchronously into the OTel SDK pipeline,
+    // and surfaces captured numeric errors when reading or checking the trace/recorder.
     const proc = createOtelSpanProcessor();
-    // Unrelated span without spock.* or state.* does not throw.
+    // Unrelated span without spock.* or state.* does not throw or record an error.
     proc.onEnd({ name: "http.get", attributes: { args: [Number.NaN] } });
     assert.equal(proc.trace.length, 0);
-    // Spock state attribute with bad number throws RangeError.
-    assert.throws(
-      () => proc.onEnd({ name: "to_one", attributes: { "state.x": 1e20 } }),
-      RangeError,
-    );
-    assert.throws(
-      () => proc.onEnd({ name: "to_one", attributes: { "spock.state.x": Number.NaN } }),
-      RangeError,
-    );
+    assert.deepEqual(proc.trace.lines(), []);
+    // Spock state attribute with bad number returns normally from onEnd, then fails reads.
+    assert.doesNotThrow(() => proc.onEnd({ name: "to_one", attributes: { "state.x": 1e20 } }));
+    assert.throws(() => proc.trace.lines(), RangeError);
+    assert.throws(() => proc.trace.toNdjson(), RangeError);
+
+    const proc2 = createOtelSpanProcessor();
+    assert.doesNotThrow(() => proc2.onEnd({ name: "to_one", attributes: { "spock.state.x": Number.NaN } }));
+    assert.throws(() => proc2.trace.lines(), RangeError);
+
+    // Recorder-backed OTel processor rejects checkTrace even after prior valid spans.
+    const otelSpec = createFloatSpec();
+    try {
+      const otelRec = createRecorder();
+      const recProc = otelRec.otelSpanProcessor();
+      recProc.onEnd({ name: "init", attributes: { "spock.init": true, "state.x": 0 } });
+      recProc.onEnd({ name: "to_one", attributes: { "state.x": 1 } });
+      assert.doesNotThrow(() =>
+        recProc.onEnd({ name: "to_one", attributes: { "state.x": Number.NaN } }),
+      );
+      await assert.rejects(
+        () => checkTrace(otelRec, otelSpec.specPath, { model: "m", daemon: false }),
+        RangeError,
+      );
+      assert.throws(() => recProc.trace.toNdjson(), RangeError);
+      otelRec.close();
+    } finally {
+      rmSync(otelSpec.dir, { recursive: true, force: true });
+    }
 
     // otelSpanProcessor with fields: false ignores state.* values cleanly.
     const actionOnlyProc = createOtelSpanProcessor({ fields: false });
@@ -247,28 +308,58 @@ describe("spock-trace numeric sanitization (Bug #3)", () => {
           }),
         RangeError,
       );
+
+      // Node MessagePort exposes both on/off and addEventListener; observeEmitter must
+      // guard its listener so bad numbers reject trace reads rather than leaking uncaughtException.
+      const { port1, port2 } = new MessageChannel();
+      const portRec = createRecorder({ init: { x: 0 } });
+      try {
+        portRec.observeEmitter(port1, {
+          message: (msg) => ({ action: "to_one", state: sanitizeState(msg) }),
+        });
+        port2.postMessage({ x: 1 });
+        port2.postMessage({ x: Number.NaN });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        assert.throws(() => portRec.trace.lines(), RangeError);
+        await assert.rejects(
+          () => checkTrace(portRec, specPath, { model: "m", daemon: false }),
+          RangeError,
+        );
+      } finally {
+        portRec.close();
+        port1.close();
+        port2.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("logger bindings and child() stay intact in action-only (fields: false) mode", () => {
+  test("logger bindings snapshot immutably and spare ignored metadata in both full and action-only modes", () => {
+    const boundArgs = [3];
     const rec = createRecorder({ fields: false });
-    const log = rec.logger({ bindings: { args: [42], ignoredBadState: Number.NaN } });
+    const log = rec.logger({ bindings: { args: boundArgs, ignoredBadState: Number.NaN } });
+    // Mutating boundArgs after logger creation must not change recorded action args.
+    boundArgs[0] = 4;
     log.info({ action: "reserve" });
-    log.child({ action: "release" }).info({ msg: "done" });
+    const childArgs = [9];
+    const child = log.child({ action: "release", args: childArgs });
+    childArgs[0] = 10;
+    child.info({ msg: "done" });
     assert.deepEqual(rec.trace.lines(), [
-      { action: "reserve", args: [42], state: {} },
-      { action: "release", args: [42], state: {} },
+      { action: "reserve", args: [3], state: {} },
+      { action: "release", args: [9], state: {} },
     ]);
     rec.close();
 
-    const recCustom = createRecorder({ fields: false });
+    // Custom mapper receives raw bindings including ignored high-precision metadata.
+    const recCustom = createRecorder();
     const customLog = recCustom.logger({
-      mapper: (m) => ({ action: `${String(m.component)}_${String(m.op)}`, state: {} }),
+      bindings: { time: 1.75e18 },
+      mapper: (m) => ({ action: `${String(m.component)}_${String(m.op)}`, state: { ok: 1 } }),
     });
     customLog.child({ component: "auth" }).info({ op: "login" });
-    assert.deepEqual(recCustom.trace.lines(), [{ action: "auth_login", state: {} }]);
+    assert.deepEqual(recCustom.trace.lines(), [{ action: "auth_login", state: { ok: 1 } }]);
     recCustom.close();
   });
 });
