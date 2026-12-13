@@ -29,6 +29,13 @@
 //!      produces a shortest witness for `Possibly`/`PossiblyFair`, a shortest
 //!      counterexample for `Always(k)`, and a verified avoiding path for
 //!      `Inevitably(k)`.
+//! 6. **End-to-end CSR-to-CTL bridge (`Graph::from_csr`, `build_ctl_graphs`)**:
+//!    - Composes directly with `formal/verus/live_graph.rs`: projects
+//!      `live_graph::Graph::successors_vec(s)` (excluding stutter) into
+//!      `branch_ctl::Graph::adj[s]` for both `Graph::new` and `Graph::reverse`,
+//!      discharging `fwd.wf()` and `rev.is_reverse_of(&fwd)` inside Verus.
+
+mod live_graph;
 
 use vstd::prelude::*;
 
@@ -86,6 +93,99 @@ impl Graph {
             0 <= s < fwd.num_states && 0 <= t < fwd.num_states ==>
                 (#[trigger] self.has_edge(t, s) <==> fwd.has_edge(s, t))
     }
+
+    /// Project a verified CSR `live_graph::Graph` (via `successors`, excluding stutter)
+    /// into the adjacency-list `Graph` consumed by `Check`.
+    pub fn from_csr(csr: &live_graph::Graph) -> (g: Graph)
+        requires
+            csr.wf(),
+            csr.num_states() < u32::MAX as int,
+        ensures
+            g.wf(),
+            g.num_states as int == csr.num_states(),
+            forall |s: int| 0 <= s < g.num_states ==> (#[trigger] g.adj@[s])@ == csr.row(s),
+            forall |s: int, t: int| 0 <= s < g.num_states && 0 <= t < g.num_states ==>
+                (#[trigger] g.has_edge(s, t) <==> csr.has_edge(s, t)),
+    {
+        let n = csr.states();
+        let mut adj: Vec<Vec<u32>> = Vec::new();
+        let mut s: usize = 0;
+        while s < n
+            invariant
+                csr.wf(),
+                n as int == csr.num_states(),
+                n < u32::MAX as usize,
+                s <= n,
+                adj@.len() == s,
+                forall |u: int| 0 <= u < s ==> (#[trigger] adj@[u])@ == csr.row(u),
+            decreases n - s,
+        {
+            let row = csr.successors_vec(s as u32);
+            adj.push(row);
+            s = s + 1;
+        }
+        let g = Graph { num_states: n, adj };
+        proof {
+            assert forall |u: int| 0 <= u < g.num_states implies {
+                &&& no_dups((#[trigger] g.adj@[u])@)
+                &&& forall |j: int| 0 <= j < g.adj@[u]@.len() ==> {
+                    &&& (#[trigger] g.adj@[u]@[j] as int) < g.num_states
+                    &&& g.adj@[u]@[j] as int != u
+                }
+            } by {
+                let r = csr.row(u);
+                assert(g.adj@[u]@ == r);
+                assert(live_graph::strictly_increasing(r));
+                assert forall |i: int, j: int| 0 <= i < j < r.len() implies r[i] != r[j] by {
+                    assert(r[i] < r[j]);
+                }
+            }
+            assert forall |u: int, t: int| 0 <= u < g.num_states && 0 <= t < g.num_states implies
+                (#[trigger] g.has_edge(u, t) <==> csr.has_edge(u, t))
+            by {
+                assert(g.adj@[u]@ == csr.row(u));
+            }
+        }
+        g
+    }
+}
+
+/// End-to-end CSR construction + transpose discharging `branch_ctl`'s `fwd.wf()`
+/// and `rev.is_reverse_of(&fwd)` preconditions inside Verus.
+pub fn build_ctl_graphs(states: usize, steps: &Vec<(u32, u32)>) -> (pair: (Graph, Graph))
+    requires
+        states < u32::MAX as usize,
+        live_graph::count_non_self(steps@, steps@.len() as int) <= u32::MAX as nat,
+        forall |k: int| 0 <= k < steps@.len() && steps@[k].0 != steps@[k].1 ==> {
+            &&& (steps@[k].0 as int) < states
+            &&& (steps@[k].1 as int) < states
+        },
+    ensures
+        pair.0.wf(),
+        pair.1.is_reverse_of(&pair.0),
+        pair.0.num_states == states,
+        forall |s: int, t: int| 0 <= s < states && 0 <= t < states ==>
+            (#[trigger] pair.0.has_edge(s, t) <==> live_graph::step_in_prefix(steps@, steps@.len() as int, s, t)),
+{
+    let csr = live_graph::Graph::new(states, steps);
+    let csr_rev = csr.reverse();
+    let fwd = Graph::from_csr(&csr);
+    let rev = Graph::from_csr(&csr_rev);
+    proof {
+        assert forall |s: int, t: int| 0 <= s < fwd.num_states && 0 <= t < fwd.num_states implies
+            (#[trigger] rev.has_edge(t, s) <==> fwd.has_edge(s, t))
+        by {
+            assert(rev.has_edge(t, s) <==> csr_rev.has_edge(t, s));
+            assert(csr_rev.has_edge(t, s) <==> csr.has_edge(s, t));
+            assert(fwd.has_edge(s, t) <==> csr.has_edge(s, t));
+        }
+        assert forall |s: int, t: int| 0 <= s < states && 0 <= t < states implies
+            (#[trigger] fwd.has_edge(s, t) <==> live_graph::step_in_prefix(steps@, steps@.len() as int, s, t))
+        by {
+            assert(fwd.has_edge(s, t) <==> csr.has_edge(s, t));
+        }
+    }
+    (fwd, rev)
 }
 
 /// Mirror of `spock_ir::BranchOp`.

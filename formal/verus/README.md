@@ -81,9 +81,9 @@ Verified properties (28 obligations in `past_lower.rs`, 72 total across `past_lo
 
 ### `branch_ctl.rs`
 
-Verifies the CTL branching-time model checker from [`crates/spock_engine/src/branch.rs`](../../crates/spock_engine/src/branch.rs) (`Check::{with_fair_cycles, reach_ranks, ranks, unary, truth, shortest, avoiding, failure, decide}`) against direct recursive CTL semantics (`reaches_in`, `reaches_any`, `reaches_bound`, `unary_satisfies`, `branch_satisfies`).
+Verifies the CTL branching-time model checker from [`crates/spock_engine/src/branch.rs`](../../crates/spock_engine/src/branch.rs) (`Check::{with_fair_cycles, reach_ranks, ranks, unary, truth, shortest, avoiding, failure, decide}`) against direct recursive CTL semantics (`reaches_in`, `reaches_any`, `reaches_bound`, `unary_satisfies`, `branch_satisfies`), importing `live_graph.rs` to discharge its CSR graph preconditions inside Verus.
 
-Verified properties (65 obligations, 0 errors, 0 `assume` / `admit` / `external_body`):
+Verified properties (68 obligations in `branch_ctl.rs`, 134 total across `branch_ctl.rs` + `live_graph.rs`, 0 errors, 0 `assume` / `admit` / `external_body`):
 
 1. **Exact EF & AF rank computation (`Check::ranks`, `Check::reach_ranks`)**
    - **EF mode (`all == false`)**: `ranks[s]` equals the exact minimum number of steps to reach `target` (or `NEVER = u32::MAX` iff `target` is unreachable from `s`), with finite `ranks[s] < num_states < NEVER` and overflow-free `ranks[t] + 1` proved via pigeonhole.
@@ -103,11 +103,30 @@ Verified properties (65 obligations, 0 errors, 0 `assume` / `admit` / `external_
    - For `Possibly(k)` / `PossiblyFair(k)` with non-empty `initial`, `Decision::Witness` returns a shortest valid reachability path across all initial states (within budget `k` and ending in a fair target for `PossiblyFair`).
    - For `Always(k)` failures, `Decision::Fails` returns a shortest bad-state prefix across all initial states; for `Inevitably(k)` failures, it returns a valid avoiding path (`Cycle`, `Deadlock`, or budget-exhausted `Diagnostic`); for all other failures, it returns a failing initial state.
 
+5. **Verified CSR-to-CTL bridge (`Graph::from_csr`, `build_ctl_graphs`)**
+   - Composes directly with `live_graph.rs`: projects `live_graph::Graph::successors_vec(s)` (excluding stutter) into `branch_ctl::Graph::adj[s]` for both `live_graph::Graph::new` and `live_graph::Graph::reverse`, proving `fwd.wf()`, `rev.is_reverse_of(&fwd)`, and exact edge equivalence with the input non-self `steps` whenever `states < u32::MAX`.
+
+### `live_graph.rs`
+
+Verifies the compressed-sparse-row (CSR) transition graph from [`crates/spock_engine/src/live.rs`](../../crates/spock_engine/src/live.rs) (`Graph::new`, `Graph::successors_vec`, `Graph::reverse`, `Graph::steps`, `Graph::step`), composed directly into `branch_ctl.rs`.
+
+Verified properties (66 obligations, 0 errors, 0 `assume` / `admit` / `external_body`):
+
+1. **CSR construction, sorting, and in-place compaction (`Graph::new`)**
+   - Counting-sort bucketing by source (skipping self-edges `s == t` before indexing, so endpoint range bounds are required only for non-self edges), per-bucket insertion sort (`sort_slice`), and in-place deduplication (`dedup_sorted_into`) produce a valid CSR (`Graph::wf()`, for `states <= u32::MAX` and `states < usize::MAX`) with strictly increasing, irreflexive, in-range rows.
+   - Exact edge relation: `g.has_edge(s, t)` holds if and only if `(s, t)` with `s != t` occurs in `steps`.
+
+2. **CSR transpose (`Graph::reverse`)**
+   - Counting-sort transpose (mirroring production `for s in 0..n as u32`) preserves strict row ordering and irreflexivity without re-sorting, and satisfies `rev.has_edge(t, s) <==> self.has_edge(s, t)` for all `0 <= s, t < states`.
+
+3. **Sorted stutter insertion (`Graph::steps`, `Graph::step`)**
+   - `Graph::partition_point_row` computes the unique split index where `row[..at] < s < row[at..]`, so `Graph::steps(s)` returns a strictly increasing sequence containing `self.row(s) ∪ {s}` and `Graph::step(s, k)` indexes that exact sequence.
+
 ### Proof Boundary (What Remains Outside Verus)
 
 - `past_product.rs` proves soundness, minimality, and completeness **relative to the supplied `Graph` and `initial` slice**. That the supplied graph is complete (no state/depth budget truncation, no POR, no COI dead-field projection), that state IDs preserve whole-state identity, and that `check_model` enforces model eligibility are outside the Verus proof (see `FINDINGS.md` §4).
-- `branch_ctl.rs` proves soundness, completeness, and witness/counterexample correctness **relative to the supplied post-normalization `Graph` (irreflexive / non-stuttering, duplicate-free, `num_states < u32::MAX`, matching `Graph::new` in `live.rs:73-89`), its transpose `prev`, valid `initial` IDs, an `atom` callback defined on the function IDs occurring in `formula` (`formula_uses_atom`), and the supplied `fair_states` mask** (computing `fair_states` via Tarjan SCC in `live.rs` is outside `branch_ctl.rs`).
-- These files are standalone Verus models that mirror `crates/spock_engine/src/past.rs`, `crates/spock_engine/src/past/lower.rs`, `crates/spock_engine/src/past/product.rs`, and `crates/spock_engine/src/branch.rs` rather than compiling the production crate directly; correspondence between the Rust crate and the Verus models is maintained by inspection.
+- `branch_ctl.rs` composes with `live_graph.rs` (`build_ctl_graphs`) to discharge `fwd.wf()` and `rev.is_reverse_of(&fwd)` from raw `(states, steps)` when `states < u32::MAX`, non-self endpoints are `< states`, and non-self pre-dedup count is `<= u32::MAX` (enforced in production by `crates/spock_engine/src/search.rs:1653-1656`). Valid `initial` IDs, an `atom` callback defined on the function IDs occurring in `formula` (`formula_uses_atom`), and the supplied `fair_states` mask (Tarjan SCC in `live.rs`) remain outside `branch_ctl.rs`.
+- These files are standalone Verus models that mirror `crates/spock_engine/src/past.rs`, `crates/spock_engine/src/past/lower.rs`, `crates/spock_engine/src/past/product.rs`, `crates/spock_engine/src/branch.rs`, and `crates/spock_engine/src/live.rs` rather than compiling the production crate directly; correspondence between the Rust crate and the Verus models is maintained by inspection (in particular, `live_graph.rs` models Rust's `slice::sort_unstable` with insertion sort `sort_slice`, `slice::partition_point` with binary search `partition_point_row`, and `Graph::successors` / `Graph::steps` borrows and iterators with eager `Vec` copies).
 
 ### `FINDINGS.md`
 
@@ -125,6 +144,9 @@ verus --triggers-mode silent --rlimit 20 formal/verus/past_lower.rs
 # Verify past_product.rs + past_monitor.rs end-to-end (80 verified, 0 errors)
 verus --triggers-mode silent --rlimit 20 formal/verus/past_product.rs
 
-# Verify branch_ctl.rs standalone (65 verified, 0 errors)
+# Verify live_graph.rs standalone (66 verified, 0 errors)
+verus --triggers-mode silent --rlimit 20 formal/verus/live_graph.rs
+
+# Verify branch_ctl.rs + live_graph.rs end-to-end (134 verified, 0 errors)
 verus --triggers-mode silent --rlimit 20 formal/verus/branch_ctl.rs
 ```
