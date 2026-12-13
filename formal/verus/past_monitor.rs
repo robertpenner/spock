@@ -684,13 +684,25 @@ impl<A> MonitorPlan<A> {
     /// Construct and validate a monitor plan (mirrors `MonitorPlan::new` in `past.rs`).
     pub fn new(nodes: Vec<Node<A>>, roots: &[NodeId]) -> (res: Result<Self, PlanError>)
         ensures
+            res is Ok <==> (
+                dag_valid(nodes@)
+                    && forall |k: int| 0 <= k < roots@.len() ==> (roots@[k].0 as int) < nodes@.len()
+            ),
             match res {
                 Ok(plan) => {
                     &&& plan.wf()
                     &&& plan.nodes@ == nodes@
                     &&& plan.root_nodes@ == roots@
                 }
-                Err(_) => true,
+                Err(PlanError::InvalidRoot(root)) => {
+                    &&& (root.0 as int) >= nodes@.len()
+                    &&& exists |k: int| 0 <= k < roots@.len() && roots@[k] == root
+                }
+                Err(PlanError::InvalidOperand { node, operand }) => {
+                    &&& (node.0 as int) < nodes@.len()
+                    &&& operand.0 >= node.0
+                    &&& !node_operands_valid(nodes@, node.0 as int)
+                }
             }
     {
         let n = nodes.len();
@@ -720,6 +732,7 @@ impl<A> MonitorPlan<A> {
         {
             let root = roots[r];
             if root.0 >= n {
+                assert(roots@[r as int] == root);
                 return Err(PlanError::InvalidRoot(root));
             }
             retained.set(root.0, true);
@@ -748,40 +761,48 @@ impl<A> MonitorPlan<A> {
                 Node::Atom(_) => {}
                 Node::Not(a) => {
                     if a.0 >= i {
+                        assert(!node_operands_valid(nodes@, i as int));
                         return Err(PlanError::InvalidOperand { node: NodeId(i), operand: *a });
                     }
                 }
                 Node::And(a, b) | Node::Or(a, b) | Node::Implies(a, b) => {
                     if a.0 >= i {
+                        assert(!node_operands_valid(nodes@, i as int));
                         return Err(PlanError::InvalidOperand { node: NodeId(i), operand: *a });
                     }
                     if b.0 >= i {
+                        assert(!node_operands_valid(nodes@, i as int));
                         return Err(PlanError::InvalidOperand { node: NodeId(i), operand: *b });
                     }
                 }
                 Node::Once(a) | Node::Historically(a) => {
                     if a.0 >= i {
+                        assert(!node_operands_valid(nodes@, i as int));
                         return Err(PlanError::InvalidOperand { node: NodeId(i), operand: *a });
                     }
                     retained.set(i, true);
                 }
                 Node::Since(a, b) => {
                     if a.0 >= i {
+                        assert(!node_operands_valid(nodes@, i as int));
                         return Err(PlanError::InvalidOperand { node: NodeId(i), operand: *a });
                     }
                     if b.0 >= i {
+                        assert(!node_operands_valid(nodes@, i as int));
                         return Err(PlanError::InvalidOperand { node: NodeId(i), operand: *b });
                     }
                     retained.set(i, true);
                 }
                 Node::Previously(a) | Node::WeakPreviously(a) => {
                     if a.0 >= i {
+                        assert(!node_operands_valid(nodes@, i as int));
                         return Err(PlanError::InvalidOperand { node: NodeId(i), operand: *a });
                     }
                     retained.set(a.0, true);
                 }
                 Node::PrevDistinct(a) => {
                     if a.0 >= i {
+                        assert(!node_operands_valid(nodes@, i as int));
                         return Err(PlanError::InvalidOperand { node: NodeId(i), operand: *a });
                     }
                     retained.set(a.0, true);
@@ -882,6 +903,7 @@ impl<A> MonitorPlan<A> {
                 }
                 None => {
                     // Unreachable because `retained[root.0]` is true.
+                    assert(false);
                     return Err(PlanError::InvalidRoot(root));
                 }
             }
@@ -927,7 +949,12 @@ impl<A> MonitorPlan<A> {
         ensures
             match res {
                 Ok(bits) => self.bits_match_trace(&bits, trace, eval_atom, 0),
-                Err(_) => true,
+                Err(e) => exists |k: int|
+                    0 <= k < self.nodes@.len()
+                        && match #[trigger] self.nodes@[k] {
+                            Node::Atom(a) => atom.ensures((&a,), Err(e)),
+                            _ => false,
+                        },
             }
     {
         self.observe::<S, E, F>(None, atom, Ghost(trace), Ghost(eval_atom), Ghost(0))
@@ -956,7 +983,12 @@ impl<A> MonitorPlan<A> {
         ensures
             match res {
                 Ok(bits) => self.bits_match_trace(&bits, trace, eval_atom, prev_i + 1),
-                Err(_) => true,
+                Err(e) => exists |k: int|
+                    0 <= k < self.nodes@.len()
+                        && match #[trigger] self.nodes@[k] {
+                            Node::Atom(a) => atom.ensures((&a,), Err(e)),
+                            _ => false,
+                        },
             }
     {
         self.observe::<S, E, F>(
@@ -1046,7 +1078,12 @@ impl<A> MonitorPlan<A> {
         ensures
             match res {
                 Ok(bits) => self.bits_match_trace(&bits, trace, eval_atom, i),
-                Err(_) => true,
+                Err(e) => exists |k: int|
+                    0 <= k < self.nodes@.len()
+                        && match #[trigger] self.nodes@[k] {
+                            Node::Atom(a) => atom.ensures((&a,), Err(e)),
+                            _ => false,
+                        },
             }
     {
         let n = self.nodes.len();
