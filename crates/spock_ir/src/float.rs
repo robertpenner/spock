@@ -665,4 +665,29 @@ mod tests {
             assert_eq!(one.eval_binary(FloatOp::Max, nan), one);
         }
     }
+
+    #[test]
+    fn characterization_parse_literal_double_rounds_f16_and_f8_decimal_midpoints() {
+        // f16: 1.0 is 0x3C00 (even LSB), next representable value is 1 + 2^-10 = 0x3C01,
+        // and the exact midpoint is 1 + 2^-11 = 1.00048828125.
+        // 1.0004882812500000001 = 1 + 2^-11 + 10^-19 is strictly above the midpoint, so
+        // direct round-to-nearest-even to binary16 must yield 0x3C01.
+        // Follow-up fix contract: parse_literal should round directly to f16 -> 0x3C01.
+        // Today parse_literal parses via f64 (half-ULP at 1.0 is 2^-53 ~= 1.11e-16 > 1e-19),
+        // collapsing the value to the exact tie 1 + 2^-11, which f64_to_f16 ties-to-even
+        // down to 0x3C00.
+        let f16_val = parse_literal("1.0004882812500000001f16", FloatType::F64)
+            .expect("f16 literal parses");
+        assert_eq!(f16_val, FloatVal::from_bits(FloatType::F16, 0x3C00));
+
+        // f8 (OCP E4M3FN): 1.0 is 0x38 (even LSB), next representable value is 1.125 = 0x39,
+        // and the exact midpoint is 1 + 2^-4 = 1.0625.
+        // 1.0625000000000000001 = 1.0625 + 10^-19 is strictly above the midpoint, so
+        // direct round-to-nearest-even to f8 must yield 0x39.
+        // Follow-up fix contract: parse_literal should round directly to f8 -> 0x39.
+        // Today double rounding through f64 collapses to the exact tie 1.0625 -> 0x38.
+        let f8_val =
+            parse_literal("1.0625000000000000001f8", FloatType::F64).expect("f8 literal parses");
+        assert_eq!(f8_val, FloatVal::from_bits(FloatType::F8, 0x38));
+    }
 }
