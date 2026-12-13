@@ -1531,27 +1531,185 @@ fn collect_abstract_atoms(
     }
 }
 
-fn parse_rational(sexp: &Sexp) -> Result<spock_ir::Rational, String> {
+#[derive(Clone, Copy, Debug)]
+enum ExactUInt {
+    Fit(u128),
+    Huge,
+}
+
+fn mul_exact_uint(a: ExactUInt, b: ExactUInt) -> ExactUInt {
+    match (a, b) {
+        (ExactUInt::Fit(0), _) | (_, ExactUInt::Fit(0)) => ExactUInt::Fit(0),
+        (ExactUInt::Fit(x), ExactUInt::Fit(y)) => {
+            x.checked_mul(y).map_or(ExactUInt::Huge, ExactUInt::Fit)
+        }
+        _ => ExactUInt::Huge,
+    }
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn div_decimal_digits_by_5(digits: &mut Vec<u8>) -> bool {
+    if digits.last().copied().is_none_or(|d| d != 0 && d != 5) {
+        return false;
+    }
+    let mut rem = 0u8;
+    for d in digits.iter_mut() {
+        let cur = rem * 10 + *d;
+        *d = cur / 5;
+        rem = cur % 5;
+    }
+    debug_assert_eq!(rem, 0);
+    let first_nonzero = digits.iter().position(|&d| d != 0).unwrap_or(digits.len());
+    digits.drain(..first_nonzero);
+    true
+}
+
+fn decimal_digits_to_exact_uint(digits: &[u8]) -> ExactUInt {
+    let mut acc = 0u128;
+    for &d in digits {
+        let Some(next) = acc.checked_mul(10).and_then(|v| v.checked_add(d as u128)) else {
+            return ExactUInt::Huge;
+        };
+        acc = next;
+    }
+    ExactUInt::Fit(acc)
+}
+
+fn parse_unsigned_decimal_fraction(text: &str) -> Option<(ExactUInt, ExactUInt)> {
+    let (int_part, frac_part) = match text.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (text, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let int_trimmed = int_part.trim_start_matches('0');
+    let frac_trimmed = frac_part.trim_end_matches('0');
+    if int_trimmed.is_empty() && frac_trimmed.is_empty() {
+        return Some((ExactUInt::Fit(0), ExactUInt::Fit(1)));
+    }
+    if frac_trimmed.is_empty() {
+        let n = int_trimmed.parse::<u128>().map_or(ExactUInt::Huge, ExactUInt::Fit);
+        return Some((n, ExactUInt::Fit(1)));
+    }
+    let mut digits: Vec<u8> = int_trimmed
+        .bytes()
+        .chain(frac_trimmed.bytes())
+        .skip_while(|&b| b == b'0')
+        .map(|b| b - b'0')
+        .collect();
+    let k = frac_trimmed.len();
+    // Cancel shared factors of 5 before computing 10^k so dyadic decimals like
+    // 1 / 2^62 (62 fractional digits = 5^62 / 10^62) reduce exactly without
+    // overflowing u128.
+    let mut fives_cancelled = 0usize;
+    while fives_cancelled < k && div_decimal_digits_by_5(&mut digits) {
+        fives_cancelled += 1;
+    }
+    let n = decimal_digits_to_exact_uint(&digits);
+    let pow2 = u32::try_from(k)
+        .ok()
+        .and_then(|e| 1u128.checked_shl(e))
+        .map_or(ExactUInt::Huge, ExactUInt::Fit);
+    let pow5 = u32::try_from(k - fives_cancelled)
+        .ok()
+        .and_then(|e| 5u128.checked_pow(e))
+        .map_or(ExactUInt::Huge, ExactUInt::Fit);
+    Some((n, mul_exact_uint(pow2, pow5)))
+}
+
+fn parse_sexp_fraction(sexp: &Sexp) -> Result<(bool, ExactUInt, ExactUInt), String> {
     if let Some(atom) = sexp.as_atom() {
-        return spock_ir::Rational::parse_decimal(atom)
-            .ok_or_else(|| format!("expected Rational from solver, got {atom}"));
+        let s = atom.trim();
+        let (neg, rest) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s.strip_prefix('+').unwrap_or(s)),
+        };
+        if let Some((a, b)) = rest.split_once('/') {
+            let (na, da) = parse_unsigned_decimal_fraction(a.trim())
+                .ok_or_else(|| format!("expected Rational from solver, got {atom}"))?;
+            let (nb, db) = parse_unsigned_decimal_fraction(b.trim())
+                .ok_or_else(|| format!("expected Rational from solver, got {atom}"))?;
+            if matches!(nb, ExactUInt::Fit(0)) {
+                return Err(format!("zero denominator from solver: {atom}"));
+            }
+            return Ok((neg, mul_exact_uint(na, db), mul_exact_uint(da, nb)));
+        }
+        let (n, d) = parse_unsigned_decimal_fraction(rest)
+            .ok_or_else(|| format!("expected Rational from solver, got {atom}"))?;
+        return Ok((neg, n, d));
     }
     if let Some(items) = sexp.as_list() {
         if items.len() == 2 && items[0].as_atom() == Some("-") {
-            let inner = parse_rational(&items[1])?;
-            return inner
-                .checked_neg()
-                .ok_or_else(|| "rational negation overflow from solver".into());
+            let (neg, n, d) = parse_sexp_fraction(&items[1])?;
+            return Ok((!neg, n, d));
         }
         if items.len() == 3 && items[0].as_atom() == Some("/") {
-            let num = parse_rational(&items[1])?;
-            let den = parse_rational(&items[2])?;
-            return num
-                .checked_div(den)
-                .ok_or_else(|| "invalid rational quotient from solver".into());
+            let (na, numa, dena) = parse_sexp_fraction(&items[1])?;
+            let (nb, numb, denb) = parse_sexp_fraction(&items[2])?;
+            if matches!(numb, ExactUInt::Fit(0)) {
+                return Err(format!("zero denominator from solver: {sexp:?}"));
+            }
+            return Ok((na ^ nb, mul_exact_uint(numa, denb), mul_exact_uint(dena, numb)));
         }
     }
     Err(format!("expected Rational from solver, got {sexp:?}"))
+}
+
+/// Parses a solver `Real` S-expression into a 64-bit [`spock_ir::Rational`].
+///
+/// Returns `Ok(Ok(r))` when the exact rational fits in 64-bit `(num, den)`,
+/// `Ok(Err(()))` when it is a valid rational value that overflows 64-bit `Rational`,
+/// and `Err(msg)` when the S-expression is not a concrete rational literal.
+pub(crate) fn parse_rational_sexp(sexp: &Sexp) -> Result<Result<spock_ir::Rational, ()>, String> {
+    let (neg, num, den) = parse_sexp_fraction(sexp)?;
+    match (num, den) {
+        (_, ExactUInt::Fit(0)) => Err(format!("zero denominator from solver: {sexp:?}")),
+        (ExactUInt::Fit(0), _) => Ok(Ok(spock_ir::Rational::ZERO)),
+        (ExactUInt::Fit(n), ExactUInt::Fit(d)) => {
+            let g = gcd_u128(n, d);
+            let rn = n / g;
+            let rd = d / g;
+            let Ok(den_i64) = i64::try_from(rd) else {
+                return Ok(Err(()));
+            };
+            let num_i64 = if neg {
+                if rn == (i64::MAX as u128) + 1 {
+                    i64::MIN
+                } else if let Ok(v) = i64::try_from(rn) {
+                    -v
+                } else {
+                    return Ok(Err(()));
+                }
+            } else if let Ok(v) = i64::try_from(rn) {
+                v
+            } else {
+                return Ok(Err(()));
+            };
+            Ok(Ok(spock_ir::Rational::from_parts_unchecked(num_i64, den_i64)))
+        }
+        (ExactUInt::Huge, _) | (_, ExactUInt::Huge) => Ok(Err(())),
+    }
+}
+
+fn parse_rational(sexp: &Sexp) -> Result<spock_ir::Rational, String> {
+    match parse_rational_sexp(sexp)? {
+        Ok(r) => Ok(r),
+        Err(()) => Err(format!("rational value from solver overflows 64-bit Rational: {sexp:?}")),
+    }
 }
 
 fn array_const_default(sexp: &Sexp) -> Option<&Sexp> {
@@ -1829,5 +1987,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parse_rational_sexp_handles_i64_min_dyadic_decimals_and_overflow() {
+        use super::parse_rational_sexp;
+
+        // Negative fraction whose numerator is |i64::MIN| reduces to i64::MIN / 3.
+        let min_div_3 = parse_sexp("(- (/ 9223372036854775808.0 3.0))");
+        assert_eq!(
+            parse_rational_sexp(&min_div_3),
+            Ok(Ok(spock_ir::Rational::new(i128::from(i64::MIN), 3).unwrap()))
+        );
+
+        // Positive +2^63 / 3 overflows i64 numerator.
+        let pos_overflow = parse_sexp("(/ 9223372036854775808.0 3.0)");
+        assert_eq!(parse_rational_sexp(&pos_overflow), Ok(Err(())));
+
+        // Dyadic decimals with >38 fractional digits fit in i64 once factors of 5 cancel.
+        let inv_2_40 = parse_sexp("0.0000000000009094947017729282379150390625");
+        assert_eq!(
+            parse_rational_sexp(&inv_2_40),
+            Ok(Ok(spock_ir::Rational::new(1, 1i128 << 40).unwrap()))
+        );
+        let inv_2_62 =
+            parse_sexp("0.00000000000000000021684043449710088680149056017398834228515625");
+        assert_eq!(
+            parse_rational_sexp(&inv_2_62),
+            Ok(Ok(spock_ir::Rational::new(1, 1i128 << 62).unwrap()))
+        );
+
+        // 1 / 2^63 overflows i64 denominator.
+        let inv_2_63 =
+            parse_sexp("0.000000000000000000108420217248550443400745280086994171142578125");
+        assert_eq!(parse_rational_sexp(&inv_2_63), Ok(Err(())));
+
+        // Huge >u128 reduced fraction from solver reports overflow rather than parse error.
+        let huge = parse_sexp("(/ 1.0 99999999999999999999999999999999999999999999999999.0)");
+        assert_eq!(parse_rational_sexp(&huge), Ok(Err(())));
     }
 }
