@@ -1131,3 +1131,65 @@ impl Serialize for DifferenceJson<'_> {
         map.end()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spock_ir::{
+        Seen,
+        float::{FloatType, FloatVal},
+    };
+
+    #[test]
+    fn characterization_json_value_float_serialization_and_signed_zero_roundtrip_loss() {
+        let src = "\
+struct State { x: f64 }
+impl State {
+    action init() -> State { State { x: 0.0 } }
+    action next(self) -> State { self }
+}
+model m { init = State::init; next = State::next; }
+";
+        let program = spock_types::load("report_float_char.spock", src, Some("m"))
+            .unwrap_or_else(|e| panic!("{}", e.render("report_float_char.spock", src)));
+
+        let serialize_f64 = |f: FloatVal| {
+            let v = Value::Float(f);
+            serde_json::to_string(&JsonValue { program: &program, value: &v })
+                .expect("JsonValue serializes")
+        };
+
+        assert_eq!(serialize_f64(FloatVal::nan(FloatType::F64)), "\"NaN\"");
+        assert_eq!(serialize_f64(FloatVal::inf(FloatType::F64)), "\"Infinity\"");
+        assert_eq!(serialize_f64(FloatVal::neg_inf(FloatType::F64)), "\"-Infinity\"");
+        assert_eq!(serialize_f64(FloatVal::from_f64(FloatType::F64, 0.0)), "0.0");
+
+        // Follow-up fix contract: -0.0f64 should serialize via a lossless wire encoding
+        // (e.g. "-0.0" or a tagged float object) so JSON consumers such as JavaScript
+        // preserve the sign bit across JSON.parse -> JSON.stringify.
+        // Today spock_report emits a bare JSON number "-0.0", which JS JSON.stringify
+        // re-emits as "0".
+        let neg_zero = FloatVal::from_f64(FloatType::F64, -0.0);
+        assert_eq!(serialize_f64(neg_zero), "-0.0");
+
+        // Re-ingesting the JS-re-encoded "0" produces +0.0 (bits 0x0), which fails
+        // canonical bit-exact equality against -0.0 (bits 0x8000_0000_0000_0000).
+        let reingested =
+            spock_types::trace_json_event(&program, "t.jsonl", r#"{"state":{"x":0}}"#, 1, true)
+                .expect("0 parses as f64");
+        let parsed = match &reingested.state {
+            Seen::Is(Value::Struct(_, fields)) => match fields[0] {
+                Value::Float(f) => f,
+                ref other => panic!("expected FloatVal, got {other:?}"),
+            },
+            Seen::Fields(fields) => match &fields[0] {
+                Seen::Is(Value::Float(f)) => *f,
+                other => panic!("expected Seen::Is(Float), got {other:?}"),
+            },
+            other => panic!("expected struct or fields state, got {other:?}"),
+        };
+        assert_eq!(parsed.bits, 0x0000_0000_0000_0000);
+        assert_eq!(neg_zero.bits, 0x8000_0000_0000_0000);
+        assert_ne!(parsed, neg_zero);
+    }
+}
