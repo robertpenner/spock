@@ -1,10 +1,10 @@
 # AFK Run — Layer 1 numeric characterization tests (#1 parent, #2–#5)
 
-**Status:** active
+**Status:** completed
 
 **Branch:** `1-layer1-numeric-characterization` (in `/workspaces/spock`, `robertpenner/spock`)
 
-**Pull request:** `robertpenner/spock#6` (https://github.com/robertpenner/spock/pull/6, draft)
+**Pull request:** `robertpenner/spock#6` (https://github.com/robertpenner/spock/pull/6)
 
 **Started:** 2026-12-13 04:01:45 UTC
 
@@ -48,30 +48,37 @@ Not resumed (fresh run).
 
 ### Publication at stop or handoff
 
-**Published head:** pending.
+**Published head:** final run-log commit pushed to `origin/1-layer1-numeric-characterization` (all 4 slice commits `40d2b6d`, `efd59bc`, `b8fab14`, `e7037dc` and run-log commits pushed; clean working tree).
 
 **Unverified checkpoint:** none.
 
-**Remaining local work:** active run in progress.
+**Remaining local work:** none.
 
 ### Final series review
 
-**Base/head:** pending.
+**Base/head:** `a2afcc2..c01b193` (7 changed files: 6 test files + this run log; zero production code changes).
 
-**Contracts:** `robertpenner/spock#1`, `#2`, `#3`, `#4`, `#5`.
+**Contracts:** `robertpenner/spock#1`, `#2`, `#3`, `#4`, `#5` (bodies and refreshed just-in-time agent briefs materialized in scratch directory).
 
-**Evidence:** pending.
+**Evidence:** Separate-context `code-review` agent verified provenance (`a2afcc288e40373143d3a867540f1330c3c9908c`..`c01b19316591001050bc2b5bb662ae2d7f9c01c7`, 7 files), all acceptance criteria across `#1`–`#5`, bit-level math on double-rounding and `parse_float` width bugs, Maxim binary64 ports, test isolation, and follow-up fix-contract comments.
 
-**Findings:** pending until reviewed.
+**Findings:** No actionable findings.
 
-**Remaining blockers:** pending.
+**Remaining blockers:** none.
 
-**Completed:** pending.
+**Completed:** 2026-12-13 04:31:58 UTC
 
-**Duration:** pending.
+**Duration:** 30m 13s (1813s; measured from `2026-12-13T04:01:45Z` to final run-log commit timestamp `2026-12-13T04:31:58Z`).
 
-**Final verification:** pending.
+**Final verification:**
+- `plugins/npm/spock-trace`: `npm run typecheck` (exit 0) and `npm test` (20 passed, 0 failed; `spock daemon stop` executed after run).
+- `crates/spock_ir`, `crates/spock_report`, `crates/spock_types`, `crates/spock_smt`: `cargo test -p spock_ir -p spock_report -p spock_types -p spock_smt --lib` (46 passed, 0 failed: 16 `spock_ir`, 6 `spock_report`, 4 `spock_types`, 20 `spock_smt`).
+- `crates/spock_smt`: `cargo test -p spock_smt --test hof_float_text_soundness` (14 passed, 0 failed on Z3 4.8.12; `cvc5` not installed).
+- Unfiltered crate runs with `--no-fail-fast`: `-p spock_ir -p spock_report -p spock_types` (149 passed, 2 pre-existing failures) and `-p spock_smt` (105 passed, 10 pre-existing failures).
 
-**Result:** pending.
+**Result:** All 4 Layer 1 numeric characterization slices (`#2`, `#3`, `#4`, `#5`) are integrated and verified on `1-layer1-numeric-characterization` (`robertpenner/spock#6`) with zero production code edits and no actionable findings from separate-context review.
 
-**Pre-existing unrelated failure(s):** `crates/spock_types/tests/lower.rs` (`every_spec_line_fits_in_100_columns` at `specs/ddmin.spock:47` and `every_model_of_every_spec_lowers` at `specs/ddmin.spock:577`, introduced in upstream `7adc6f6`).
+**Pre-existing unrelated failure(s):**
+- `crates/spock_types/tests/lower.rs`: 2 failures (`every_spec_line_fits_in_100_columns` at `specs/ddmin.spock:47` and `every_model_of_every_spec_lowers` at `specs/ddmin.spock:577`, introduced in upstream `7adc6f6`).
+- `crates/spock_smt` on Z3 4.8.12 without `cvc5`: 10 failures across untouched integration test files (`crates/spock_smt/tests/optimization_proofs.rs`: 1 timeout on `theorem_hof_beta_reduction_zero_overhead_and_smt_equivalence`; `crates/spock_smt/tests/oracles.rs`: 1 `incomplete (theory array)` on `multi_solver_oracle_epr_z3_cvc5_and_explicit_engine`; `crates/spock_smt/tests/prove_and_symbolic.rs`: 8 failures).
+
