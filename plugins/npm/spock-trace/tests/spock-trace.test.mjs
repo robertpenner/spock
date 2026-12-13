@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import diagnosticsChannel from "node:diagnostics_channel";
 import { EventEmitter } from "node:events";
-import { resolve } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -476,5 +478,99 @@ describe("spock-trace", () => {
     });
     const fallback = await dispatch('{"op":"step","action":"State::inc","args":[2]}');
     assert.deepEqual(fallback, { response: { state: { action: "inc", args: [2] } }, quit: false });
+  });
+
+  test("characterization (#2): sanitizeState omits non-finite floats and finite floats with |x| >= 2^53", () => {
+    // Follow-up fix contract: typed float transport should preserve NaN, +/-Infinity,
+    // negative zero, and finite binary64 values with |x| >= 2^53 (and fail loudly rather
+    // than silently omitting required observable fields).
+    const clean = sanitizeState({
+      nan: Number.NaN,
+      posInf: Number.POSITIVE_INFINITY,
+      negInf: Number.NEGATIVE_INFINITY,
+      twoPow53: 2 ** 53,
+      negTwoPow53: -(2 ** 53),
+      largeFloat: 1e20,
+      maxFinite: Number.MAX_VALUE,
+      negZero: -0,
+      half: 0.5,
+      safeInt: 42,
+    });
+
+    assert.equal("nan" in clean, false);
+    assert.equal("posInf" in clean, false);
+    assert.equal("negInf" in clean, false);
+    assert.equal("twoPow53" in clean, false);
+    assert.equal("negTwoPow53" in clean, false);
+    assert.equal("largeFloat" in clean, false);
+    assert.equal("maxFinite" in clean, false);
+
+    assert.equal(clean.half, 0.5);
+    assert.equal(clean.safeInt, 42);
+    assert.equal(Object.is(clean.negZero, -0), true);
+    // JSON.stringify destroys the sign of -0 before the trace reaches `spock trace`.
+    assert.equal(JSON.stringify({ negZero: clean.negZero }), '{"negZero":0}');
+  });
+
+  test("characterization (#2): spock trace false-passes omitted large floats and rejects JS -0 against -0.0f64", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "spock-trace-float-char-"));
+    const specPath = join(dir, "float_obs.spock");
+    writeFileSync(
+      specPath,
+      [
+        "struct State { x: f64 }",
+        "impl State {",
+        "  action init() -> State { State { x: 0.0 } }",
+        "  action to_one(self) -> State { State { x: 1.0 } }",
+        "  action to_neg_zero(self) -> State { State { x: -0.0 } }",
+        "  action next(self) -> State { any { self.to_one(), self.to_neg_zero() } }",
+        "}",
+        "model m { init = State::init; next = State::next; deadlock = false; }",
+      ].join("\n"),
+      "utf8",
+    );
+
+    try {
+      // Strict API path: TraceBuilder rejects finite binary64 values with |x| >= 2^53
+      // as unsafe integers even when the target Spock field has type f64.
+      assert.throws(() => createTrace({ x: 1e20 }), /not a safe integer/);
+      assert.throws(() => createTrace({ x: Number.MAX_VALUE }), /not a safe integer/);
+
+      // Observer/sanitizer path: observing x = 1e20 against State::to_one (x = 1.0f64)
+      // must fail conformance once float transport is fixed. Today sanitizeState drops x
+      // because Number.isInteger(1e20) is true while Number.isSafeInteger(1e20) is false,
+      // turning the field into Seen::Unknown so `spock trace` reports a false match.
+      const emitter = new EventEmitter();
+      const falsePass = await expectConforms(
+        specPath,
+        "m",
+        { daemon: false, partial: true },
+        (rec) => {
+          rec.init({ x: 0 });
+          rec.observeEmitter(emitter, ["to_one"]);
+          emitter.emit("to_one", { x: 1e20 });
+        },
+      );
+      assert.equal(falsePass.outcome.kind, "matches");
+
+      // Follow-up fix contract: observing JS -0 against State::to_neg_zero (x = -0.0f64)
+      // must match via an exact float wire encoding. Today JSON.stringify(-0) emits 0,
+      // which fails canonical bit-equality matching against -0.0f64 in spock_engine::trace.
+      await assert.rejects(
+        () =>
+          expectConforms(specPath, "m", { daemon: false, partial: true }, (rec) => {
+            rec.init({ x: 0 });
+            rec.step("to_neg_zero", { x: -0 });
+          }),
+        (err) => {
+          assert.ok(err instanceof SpockConformanceError);
+          assert.equal(err.exitCode, 14);
+          assert.equal(err.report.outcome.kind, "diverges");
+          return true;
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
