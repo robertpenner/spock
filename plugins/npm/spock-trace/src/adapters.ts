@@ -1,4 +1,4 @@
-import { SKIP, isPlainObject, sanitizeState, sanitizeValue } from "./sanitize.js";
+import { SKIP, isPlainObject, sanitizeState, sanitizeValueAt } from "./sanitize.js";
 import { createTrace } from "./trace.js";
 import type {
   ConsoleCapture,
@@ -72,7 +72,7 @@ function isIgnoredFlatMetaKey(key: string, value: unknown): boolean {
 
 function sanitizeArgs(raw: unknown): TraceArgs | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const clean = sanitizeValue(raw);
+  const clean = sanitizeValueAt(raw, new Set(), "args");
   return Array.isArray(clean) ? clean : undefined;
 }
 
@@ -98,24 +98,27 @@ export function defaultRecordMapper(
   const fieldsEnabled = options?.fields !== false;
   const event = typeof record["event"] === "string" ? record["event"] : undefined;
   const action = typeof record["action"] === "string" ? record["action"] : undefined;
-  const rawState = isPlainObject(record["state"])
-    ? sanitizeState(record["state"])
-    : undefined;
+  const hasRawState = isPlainObject(record["state"]);
+  const rawState =
+    fieldsEnabled && hasRawState ? sanitizeState(record["state"]) : undefined;
 
-  let args: TraceArgs | undefined;
-  if (Array.isArray(record["args"])) {
-    args = sanitizeArgs(record["args"]);
-  } else if (record["arg"] !== undefined) {
-    const cleanArg = sanitizeValue(record["arg"]);
-    if (cleanArg !== SKIP) args = [cleanArg];
-  }
+  const collectArgs = (): TraceArgs | undefined => {
+    if (Array.isArray(record["args"])) {
+      return sanitizeArgs(record["args"]);
+    }
+    if (record["arg"] !== undefined) {
+      const cleanArg = sanitizeValueAt(record["arg"], new Set(), "arg");
+      if (cleanArg !== SKIP) return [cleanArg];
+    }
+    return undefined;
+  };
 
   const collectFlatState = (): TraceState => {
     if (!fieldsEnabled) return {};
     const flat: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(record)) {
       if (isIgnoredFlatMetaKey(k, v)) continue;
-      const clean = sanitizeValue(v);
+      const clean = sanitizeValueAt(v, new Set(), `state.${k}`);
       if (clean !== SKIP) {
         flat[k] = clean;
       }
@@ -135,6 +138,7 @@ export function defaultRecordMapper(
 
   const resolvedAction = action && action.length > 0 ? action : event && event.length > 0 ? event : undefined;
   if (resolvedAction !== undefined) {
+    const args = collectArgs();
     const state = fieldsEnabled ? (rawState ?? collectFlatState()) : {};
     const line: { action: string; args?: TraceArgs; state: TraceState } = {
       action: resolvedAction,
@@ -144,8 +148,8 @@ export function defaultRecordMapper(
     return line;
   }
 
-  if (rawState !== undefined) {
-    return { state: fieldsEnabled ? rawState : {} };
+  if (hasRawState) {
+    return { state: fieldsEnabled ? (rawState ?? {}) : {} };
   }
 
   return null;
@@ -263,7 +267,11 @@ function defaultMapOtelSpan(
       fieldKey = k.slice("spock.state.".length);
     }
     if (fieldKey !== undefined) {
-      const clean = sanitizeValue(v);
+      if (!fieldsEnabled) {
+        hasState = true;
+        continue;
+      }
+      const clean = sanitizeValueAt(v, new Set(), `state.${fieldKey}`);
       if (clean !== SKIP) {
         state[fieldKey] = clean;
         hasState = true;
@@ -271,21 +279,26 @@ function defaultMapOtelSpan(
     }
   }
 
-  let args: TraceArgs | undefined;
-  const rawArgs = attrs["spock.args"] ?? attrs["args"];
-  if (Array.isArray(rawArgs)) {
-    args = sanitizeArgs(rawArgs);
-  } else if (attrs["spock.arg"] !== undefined) {
-    const clean = sanitizeValue(attrs["spock.arg"]);
-    if (clean !== SKIP) args = [clean];
-  }
-
   const finalState = fieldsEnabled ? state : {};
 
   if (spockInit) {
     return { state: finalState };
   }
+
+  const collectArgs = (): TraceArgs | undefined => {
+    const rawArgs = attrs["spock.args"] ?? attrs["args"];
+    if (Array.isArray(rawArgs)) {
+      return sanitizeArgs(rawArgs);
+    }
+    if (attrs["spock.arg"] !== undefined) {
+      const clean = sanitizeValueAt(attrs["spock.arg"], new Set(), "arg");
+      if (clean !== SKIP) return [clean];
+    }
+    return undefined;
+  };
+
   if (spockAction !== undefined) {
+    const args = collectArgs();
     const line: { action: string; args?: TraceArgs; state: TraceState } = {
       action: spockAction,
       state: finalState,
@@ -294,6 +307,7 @@ function defaultMapOtelSpan(
     return line;
   }
   if (hasState) {
+    const args = collectArgs();
     const line: { action: string; args?: TraceArgs; state: TraceState } = {
       action: span.name,
       state: finalState,

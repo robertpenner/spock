@@ -83,6 +83,8 @@ class SpockRecorder implements Recorder {
   readonly #isolateAsync: AsyncIsolationMode;
   readonly #cleanups: Array<() => void> = [];
   #closed = false;
+  #channelError: unknown = undefined;
+  #hasChannelError = false;
 
   constructor(options?: RecorderOptions | undefined) {
     this.trace = createTrace();
@@ -164,18 +166,28 @@ class SpockRecorder implements Recorder {
   subscribeChannel(channelName: string, mapper?: ChannelMapper | undefined): () => void {
     const handler = (message: unknown, name: string | symbol): void => {
       if (!this.#shouldAcceptChannelEvent()) return;
-      const nameStr = typeof name === "string" ? name : String(name);
-      if (mapper !== undefined) {
-        const mapped = mapper(message, nameStr);
-        if (mapped !== null && mapped !== undefined) {
-          this.record(mapped);
+      try {
+        const nameStr = typeof name === "string" ? name : String(name);
+        if (mapper !== undefined) {
+          const mapped = mapper(message, nameStr);
+          if (mapped !== null && mapped !== undefined) {
+            this.record(mapped);
+          }
+          return;
         }
-        return;
-      }
-      if (isPlainObject(message)) {
-        const mapped = defaultRecordMapper(message, { fields: !this.#actionsOnly });
-        if (mapped !== null) {
-          this.record(mapped);
+        if (isPlainObject(message)) {
+          const mapped = defaultRecordMapper(message, { fields: !this.#actionsOnly });
+          if (mapped !== null) {
+            this.record(mapped);
+          }
+        }
+      } catch (err) {
+        // Node's diagnostics_channel.publish() traps subscriber exceptions and
+        // rethrows them asynchronously as uncaughtException. Capture the first
+        // error so check()/assertConforms()/expectConforms() reject cleanly.
+        if (!this.#hasChannelError) {
+          this.#hasChannelError = true;
+          this.#channelError = err;
         }
       }
     };
@@ -292,6 +304,7 @@ class SpockRecorder implements Recorder {
   }
 
   logger(options?: RecorderLoggerOptions | undefined): StructuredLogger {
+    const actionsOnly = this.#actionsOnly;
     const makeLogger = (bindings: TraceState): StructuredLogger => {
       const emit = (...args: unknown[]): void => {
         if (this.#closed) return;
@@ -302,7 +315,7 @@ class SpockRecorder implements Recorder {
             const merged = { action: args[0], ...bindings };
             const mapped = options?.mapper
               ? options.mapper(merged)
-              : defaultRecordMapper(merged, { fields: !this.#actionsOnly });
+              : defaultRecordMapper(merged, { fields: !actionsOnly });
             if (mapped !== null && mapped !== undefined) {
               this.record(mapped);
             }
@@ -312,7 +325,7 @@ class SpockRecorder implements Recorder {
         const merged = { ...bindings, ...extracted };
         const mapped = options?.mapper
           ? options.mapper(merged)
-          : defaultRecordMapper(merged, { fields: !this.#actionsOnly });
+          : defaultRecordMapper(merged, { fields: !actionsOnly });
         if (mapped !== null && mapped !== undefined) {
           this.record(mapped);
         }
@@ -325,12 +338,16 @@ class SpockRecorder implements Recorder {
         warn: emit,
         error: emit,
         child(extra: TraceState): StructuredLogger {
-          return makeLogger({ ...bindings, ...sanitizeState(extra) });
+          return makeLogger(
+            actionsOnly ? bindings : { ...bindings, ...sanitizeState(extra) },
+          );
         },
       };
     };
 
-    return makeLogger(options?.bindings ? sanitizeState(options.bindings) : {});
+    return makeLogger(
+      !actionsOnly && options?.bindings ? sanitizeState(options.bindings) : {},
+    );
   }
 
   captureConsole(options?: Omit<ConsoleCaptureOptions, "target"> | undefined): ConsoleCapture {
@@ -368,6 +385,9 @@ class SpockRecorder implements Recorder {
     spec: string,
     options?: ConformOptions | undefined,
   ): Promise<{ report: TraceReport; exitCode: number }> {
+    if (this.#hasChannelError) {
+      throw this.#channelError;
+    }
     const merged: ConformOptions =
       this.#actionsOnly && options?.fields === undefined
         ? { ...options, fields: false }
@@ -379,6 +399,9 @@ class SpockRecorder implements Recorder {
     spec: string,
     options?: ConformOptions | undefined,
   ): Promise<TraceReport> {
+    if (this.#hasChannelError) {
+      throw this.#channelError;
+    }
     const merged: ConformOptions =
       this.#actionsOnly && options?.fields === undefined
         ? { ...options, fields: false }
