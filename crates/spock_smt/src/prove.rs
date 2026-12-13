@@ -860,6 +860,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
                 span: ev.span,
                 uncertain_order: ev.uncertain_order,
                 map_dom_fn: ev.map_dom_fn.clone(),
+                kind: ev.kind,
             })
             .collect();
         for sk in &pred.skolems {
@@ -2001,44 +2002,145 @@ pub(crate) fn check_const_checks(
 
     for ct in &enc.const_checks {
         let prefix = &enc.preamble[..ct.preamble_end];
-        let body = format!("(assert (not {}))\n", ct.smt);
-        match run(session, prefix, &body)? {
-            CheckSat::Unsat => {}
-            CheckSat::Sat => {
-                if enc.has_abstract_model() && !enc.assumptions.is_empty() {
-                    let mut with_assumptions = Source::from(enc.preamble.clone());
-                    for (_, a) in &enc.assumptions {
-                        writeln!(with_assumptions, "(assert {a})");
+        match ct.kind {
+            crate::encode::ConstCheckKind::RationalFitsI64 => {
+                session.reset()?;
+                session.send(prefix)?;
+                match session.check_sat()? {
+                    CheckSat::Unsat => continue,
+                    CheckSat::Unknown(reason) => {
+                        return Ok(ConstCheckResult::Unknown { name: ct.name.clone(), reason });
                     }
-                    match run(session, &with_assumptions, &body)? {
-                        CheckSat::Unsat => continue,
-                        CheckSat::Sat => {
-                            if ct.uncertain_order {
-                                return Ok(ConstCheckResult::Unknown {
-                                    name: ct.name.clone(),
-                                    reason: format!("evaluation order: {}", ct.message),
+                    CheckSat::Sat => {
+                        let vals = session.get_values(std::slice::from_ref(&ct.smt))?;
+                        let Some(val) = vals.first() else {
+                            return Ok(ConstCheckResult::Unknown {
+                                name: ct.name.clone(),
+                                reason: "solver returned empty get-value for Rational const"
+                                    .to_owned(),
+                            });
+                        };
+                        match crate::decode::parse_rational_sexp(val) {
+                            Ok(Ok(_)) => continue,
+                            Ok(Err(())) => {
+                                if enc.has_abstract_model() && !enc.assumptions.is_empty() {
+                                    let mut with_assumptions = Source::from(enc.preamble.clone());
+                                    for (_, a) in &enc.assumptions {
+                                        writeln!(with_assumptions, "(assert {a})");
+                                    }
+                                    match run(session, &with_assumptions, "")? {
+                                        CheckSat::Unsat => continue,
+                                        CheckSat::Sat => {}
+                                        CheckSat::Unknown(reason) => {
+                                            return Ok(ConstCheckResult::Unknown {
+                                                name: ct.name.clone(),
+                                                reason,
+                                            });
+                                        }
+                                    }
+                                }
+                                if ct.uncertain_order {
+                                    return Ok(ConstCheckResult::Unknown {
+                                        name: ct.name.clone(),
+                                        reason: format!("evaluation order: {}", ct.message),
+                                    });
+                                }
+                                return Ok(ConstCheckResult::Failed {
+                                    message: ct.message.clone(),
+                                    span: ct.span,
                                 });
                             }
-                            return Ok(ConstCheckResult::Failed {
-                                message: ct.message.clone(),
-                                span: ct.span,
-                            });
-                        }
-                        CheckSat::Unknown(reason) => {
-                            return Ok(ConstCheckResult::Unknown { name: ct.name.clone(), reason });
+                            Err(reason) => {
+                                return Ok(ConstCheckResult::Unknown {
+                                    name: ct.name.clone(),
+                                    reason,
+                                });
+                            }
                         }
                     }
                 }
-                if ct.uncertain_order {
-                    return Ok(ConstCheckResult::Unknown {
-                        name: ct.name.clone(),
-                        reason: format!("evaluation order: {}", ct.message),
-                    });
-                }
-                return Ok(ConstCheckResult::Failed { message: ct.message.clone(), span: ct.span });
             }
-            CheckSat::Unknown(reason) => {
-                return Ok(ConstCheckResult::Unknown { name: ct.name.clone(), reason });
+            crate::encode::ConstCheckKind::RationalOverflowUnknownIfReachable => {
+                let body = format!("(assert (not {}))\n", ct.smt);
+                match run(session, prefix, &body)? {
+                    CheckSat::Unsat => {}
+                    CheckSat::Sat => {
+                        if enc.has_abstract_model() && !enc.assumptions.is_empty() {
+                            let mut with_assumptions = Source::from(enc.preamble.clone());
+                            for (_, a) in &enc.assumptions {
+                                writeln!(with_assumptions, "(assert {a})");
+                            }
+                            match run(session, &with_assumptions, &body)? {
+                                CheckSat::Unsat => continue,
+                                CheckSat::Sat => {}
+                                CheckSat::Unknown(reason) => {
+                                    return Ok(ConstCheckResult::Unknown {
+                                        name: ct.name.clone(),
+                                        reason,
+                                    });
+                                }
+                            }
+                        }
+                        return Ok(ConstCheckResult::Unknown {
+                            name: ct.name.clone(),
+                            reason: format!(
+                                "{}: cannot verify 64-bit Rational denominator bound inside quantified constant",
+                                ct.message
+                            ),
+                        });
+                    }
+                    CheckSat::Unknown(reason) => {
+                        return Ok(ConstCheckResult::Unknown { name: ct.name.clone(), reason });
+                    }
+                }
+            }
+            crate::encode::ConstCheckKind::Formula => {
+                let body = format!("(assert (not {}))\n", ct.smt);
+                match run(session, prefix, &body)? {
+                    CheckSat::Unsat => {}
+                    CheckSat::Sat => {
+                        if enc.has_abstract_model() && !enc.assumptions.is_empty() {
+                            let mut with_assumptions = Source::from(enc.preamble.clone());
+                            for (_, a) in &enc.assumptions {
+                                writeln!(with_assumptions, "(assert {a})");
+                            }
+                            match run(session, &with_assumptions, &body)? {
+                                CheckSat::Unsat => continue,
+                                CheckSat::Sat => {
+                                    if ct.uncertain_order {
+                                        return Ok(ConstCheckResult::Unknown {
+                                            name: ct.name.clone(),
+                                            reason: format!("evaluation order: {}", ct.message),
+                                        });
+                                    }
+                                    return Ok(ConstCheckResult::Failed {
+                                        message: ct.message.clone(),
+                                        span: ct.span,
+                                    });
+                                }
+                                CheckSat::Unknown(reason) => {
+                                    return Ok(ConstCheckResult::Unknown {
+                                        name: ct.name.clone(),
+                                        reason,
+                                    });
+                                }
+                            }
+                        }
+                        if ct.uncertain_order {
+                            return Ok(ConstCheckResult::Unknown {
+                                name: ct.name.clone(),
+                                reason: format!("evaluation order: {}", ct.message),
+                            });
+                        }
+                        return Ok(ConstCheckResult::Failed {
+                            message: ct.message.clone(),
+                            span: ct.span,
+                        });
+                    }
+                    CheckSat::Unknown(reason) => {
+                        return Ok(ConstCheckResult::Unknown { name: ct.name.clone(), reason });
+                    }
+                }
             }
         }
     }
