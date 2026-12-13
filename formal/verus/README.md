@@ -79,10 +79,35 @@ Verified properties (28 obligations in `past_lower.rs`, 72 total across `past_lo
    - `AtomTable::intern` leaves `predicates` unchanged on hit and appends `fn_id` on miss (`dedup_push_one`).
    - `lower_properties` produces the exact first-occurrence deduplicated leaf sequence (`expected_predicates`), ensuring no extraneous predicates are ever evaluated, while keeping all `Node::Atom` indices in bounds.
 
+### `branch_ctl.rs`
+
+Verifies the CTL branching-time model checker from [`crates/spock_engine/src/branch.rs`](../../crates/spock_engine/src/branch.rs) (`Check::{with_fair_cycles, reach_ranks, ranks, unary, truth, shortest, avoiding, failure, decide}`) against direct recursive CTL semantics (`reaches_in`, `reaches_any`, `reaches_bound`, `unary_satisfies`, `branch_satisfies`).
+
+Verified properties (65 obligations, 0 errors, 0 `assume` / `admit` / `external_body`):
+
+1. **Exact EF & AF rank computation (`Check::ranks`, `Check::reach_ranks`)**
+   - **EF mode (`all == false`)**: `ranks[s]` equals the exact minimum number of steps to reach `target` (or `NEVER = u32::MAX` iff `target` is unreachable from `s`), with finite `ranks[s] < num_states < NEVER` and overflow-free `ranks[t] + 1` proved via pigeonhole.
+   - **AF mode (`all == true`)**: `ranks[s]` equals the exact minimum layered universal admission depth (or `NEVER` iff `s` can avoid `target` indefinitely via a deadlock or cycle), using `left[s]` countdown over duplicate-free transpose adjacency lists.
+   - **`Check::reach_ranks`**: applies `fair_states` filtering for `PossiblyFair` (when configured) and leaves `Possibly` unfiltered.
+
+2. **Exact CTL evaluation (`Check::unary`, `Check::truth`)**
+   - `Check::unary` matches `unary_satisfies` at every state for all six unary path operators (`PossiblyNext`, `Possibly`, `PossiblyFair`, `Inevitably`, `Always`, `PotentiallyAlways`).
+   - `Check::truth` matches `branch_satisfies` at every state for arbitrary nested `BranchFormula` trees (`State`, `Not`, `And`, `Or`, `Implies`, `Paths`).
+
+3. **Unreachable `.expect(...)` & witness/counterexample guarantees (`Check::shortest`, `Check::avoiding`)**
+   - `Check::shortest` discharges `.expect("a step toward a ranked target")` with `unreached()`, returns a valid path from `start` of exact length `ranks[start] + 1` ending in `target` with strictly decreasing ranks and no earlier `target` state.
+   - `Check::avoiding` discharges `.expect("a step that avoids the AF goal within the remaining budget")` with `unreached()`, returns a valid `target`-free path from `start` terminating in either an `End::Cycle(to)` lasso back-edge, an `End::Deadlock` state with no successors, or an `End::Diagnostic` path of length `k + 1` exhausting step budget `k`.
+
+4. **End-to-end decision soundness, completeness, and minimality (`Check::failure`, `Check::decide`)**
+   - `Decision::Holds` / `Decision::Witness` is returned if and only if `branch_satisfies` holds at every state in `initial`.
+   - For `Possibly(k)` / `PossiblyFair(k)` with non-empty `initial`, `Decision::Witness` returns a shortest valid reachability path across all initial states (within budget `k` and ending in a fair target for `PossiblyFair`).
+   - For `Always(k)` failures, `Decision::Fails` returns a shortest bad-state prefix across all initial states; for `Inevitably(k)` failures, it returns a valid avoiding path (`Cycle`, `Deadlock`, or budget-exhausted `Diagnostic`); for all other failures, it returns a failing initial state.
+
 ### Proof Boundary (What Remains Outside Verus)
 
 - `past_product.rs` proves soundness, minimality, and completeness **relative to the supplied `Graph` and `initial` slice**. That the supplied graph is complete (no state/depth budget truncation, no POR, no COI dead-field projection), that state IDs preserve whole-state identity, and that `check_model` enforces model eligibility are outside the Verus proof (see `FINDINGS.md` §4).
-- These files are standalone Verus models that mirror `crates/spock_engine/src/past.rs`, `crates/spock_engine/src/past/lower.rs`, and `crates/spock_engine/src/past/product.rs` rather than compiling the production crate directly; correspondence between the Rust crate and the Verus models is maintained by inspection.
+- `branch_ctl.rs` proves soundness, completeness, and witness/counterexample correctness **relative to the supplied post-normalization `Graph` (irreflexive / non-stuttering, duplicate-free, `num_states < u32::MAX`, matching `Graph::new` in `live.rs:73-89`), its transpose `prev`, valid `initial` IDs, an `atom` callback defined on the function IDs occurring in `formula` (`formula_uses_atom`), and the supplied `fair_states` mask** (computing `fair_states` via Tarjan SCC in `live.rs` is outside `branch_ctl.rs`).
+- These files are standalone Verus models that mirror `crates/spock_engine/src/past.rs`, `crates/spock_engine/src/past/lower.rs`, `crates/spock_engine/src/past/product.rs`, and `crates/spock_engine/src/branch.rs` rather than compiling the production crate directly; correspondence between the Rust crate and the Verus models is maintained by inspection.
 
 ### `FINDINGS.md`
 
@@ -99,4 +124,7 @@ verus --triggers-mode silent --rlimit 20 formal/verus/past_lower.rs
 
 # Verify past_product.rs + past_monitor.rs end-to-end (80 verified, 0 errors)
 verus --triggers-mode silent --rlimit 20 formal/verus/past_product.rs
+
+# Verify branch_ctl.rs standalone (65 verified, 0 errors)
+verus --triggers-mode silent --rlimit 20 formal/verus/branch_ctl.rs
 ```
