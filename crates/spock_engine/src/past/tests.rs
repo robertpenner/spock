@@ -219,6 +219,8 @@ fn label_rejects_mismatched_monitor_bits() {
     let mut nodes = vec![Node::Atom(0)];
     nodes.extend((0..65).map(|i| Node::Previously(NodeId(i))));
     let large = MonitorPlan::new(nodes, &[NodeId(65)]).unwrap();
-    let small_bits = small.initialize(|_| Ok::<_, Infallible>(true)).unwrap();
-    let _ = large.label(&small_bits, 0);
+    // `large_bits` has 2 words while `small` expects 1 word. Slot 0 is in
+    // bounds of `large_bits`, so only the width assertion rejects this call.
+    let large_bits = large.initialize(|_| Ok::<_, Infallible>(true)).unwrap();
+    let _ = small.label(&large_bits, 0);
 }
