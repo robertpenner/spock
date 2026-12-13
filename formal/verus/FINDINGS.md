@@ -68,10 +68,10 @@ Severity scale:
 - **Location**: `crates/spock_engine/src/past/lower.rs:42`
 - **Observation**: `lower` assigns each newly interned `FnId` the index `past.predicates.len() as u32` with no bounds check.
 - **Consequence**: Safe in practice because `spock_ir::FnId` is itself backed by `u32` and `HashMap::entry` deduplicates predicates, so `predicates.len()` cannot exceed `2^32` (and at `2^32 - 1` the final index is `u32::MAX`). Still, safety depends on `FnId`'s global cardinality rather than a local check.
-- **Surfaced by**: Proving `AtomTable::intern` in `formal/verus/past_lower.rs` required bounding `total_past_nodes(props@, props@.len()) <= u32::MAX` (which implies `predicates.len() < u32::MAX` before every insertion).
+- **Surfaced by**: Proving `AtomTable::intern` in `formal/verus/past_lower.rs` required bounding `total_past_leaves(props@, props@.len()) <= u32::MAX` (separately from `total_past_nodes(props@, props@.len()) <= usize::MAX`), which guarantees `predicates.len() < u32::MAX` before every insertion.
 
-### 7. `MonitorPlan::new(...).expect(...)` in `Properties::lower` is unreachable (Verified Invariant)
-- **Location**: `crates/spock_engine/src/past/lower.rs:85`
-- **Observation**: `Properties::lower` calls `MonitorPlan::new(nodes, &roots).expect("postorder lowering satisfies MonitorPlan invariants")`.
-- **Verification**: Proved unreachable in `formal/verus/past_lower.rs` (`lower_properties` discharges the `Err(_)` branch with `unreached()`): postorder lowering preserves `dag_valid(nodes@)` and every pushed root satisfies `root.0 < nodes@.len()`, which matches the exact `Ok` biconditional proved for `MonitorPlan::new` in `past_monitor.rs`.
+### 7. `MonitorPlan::new` error path in `Properties::lower` is unreachable (Verified Invariant)
+- **Location**: `crates/spock_engine/src/past/lower.rs:51-54`
+- **Observation**: `Properties::lower` constructs the plan with `MonitorPlan::new(nodes, &roots).map_err(|err| Error::new(format!("invalid past monitor plan: {err:?}")).at(program.model.span))?`.
+- **Verification**: Proved unreachable in `formal/verus/past_lower.rs` (`lower_properties` discharges the `Err(_)` branch with `unreached()`): for modeled lowering outputs satisfying the node/leaf capacity preconditions, postorder lowering preserves `dag_valid(nodes@)` and every pushed root satisfies `root.0 < nodes@.len()`, which matches the exact `Ok` biconditional proved for `MonitorPlan::new` in `past_monitor.rs`.
 
