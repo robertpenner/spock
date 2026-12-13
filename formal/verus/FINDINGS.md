@@ -20,7 +20,9 @@ Severity scale:
 ### 2. Bitwise stutter-idempotence test excludes `PrevDistinct` (Spec / Test Gap)
 - **Location**: `crates/spock_engine/src/past/tests.rs:107-116`
 - **Observation**: `bitwise_idempotence_for_the_proved_monitor_fragment` calls `formulas(2, false, false)`, excluding both raw previous (`Previously` / `WeakPreviously`) and `PrevDistinct`.
-- **Consequence**: The test suite does not cover `PrevDistinct` under stutter-idempotence even though `MonitorPlan::advance` IS bitwise stutter-idempotent for the full fragment without `Previously` / `WeakPreviously`, including `PrevDistinct` (proved in `formal/verus/past_monitor.rs` via `lemma_advance_stutter_idempotent`). The only case where `PrevDistinct` is not bitwise stutter-idempotent is when its operand contains `Previously` or `WeakPreviously` (as in `prev_distinct_samples_the_last_index_of_the_previous_run`).
+- **Consequence**: The test suite does not cover `PrevDistinct` under whole-state bitwise stutter-idempotence, even though `MonitorPlan::advance` is bitwise stutter-idempotent for the entire fragment without `Previously` or `WeakPreviously`, including `PrevDistinct` (proved in `formal/verus/past_monitor.rs` via `lemma_advance_stutter_idempotent`). Two distinct properties are easy to conflate here:
+  - A `PrevDistinct` node's own truth value is always unchanged on a `UserStep::Stutter` step (it retains `previous[i]`), regardless of whether its operand contains `Previously` or `WeakPreviously`.
+  - Whole-packed-state (`MonitorBits`) bitwise stutter-idempotence holds when the entire plan DAG excludes `Previously` and `WeakPreviously`; if any `Previously` or `WeakPreviously` node appears anywhere in the plan (inside `PrevDistinct`'s operand or as a separate subformula), that node's retained bit can change on a stutter step even though `PrevDistinct`'s own bit stays fixed.
 
 ---
 
@@ -49,7 +51,7 @@ Severity scale:
   2. `por.rs:47` disables POR whenever `!m.properties.is_empty()`.
   3. `coi.rs:67` disables COI whenever any property is not `temporal_is_state_only` (which excludes `Past`).
 - **Consequence**: No bug today, but all three invariants are enforced in separate crates/modules (`spock_ir::coi`, `spock_engine::por`, `spock_engine::search`) rather than near `past::product::check`. If a future optimization enables POR or COI for `Past` properties without guarding `PrevDistinct` / interleaving sensitivity, `past::product::check` would silently accept the reduced graph and could miss violations or misclassify `Change` as `Stutter`.
-- **Surfaced by**: Proving completeness in `formal/verus/past_product.rs` requires the assumption that `graph` is the exact, complete user-state transition graph.
+- **Surfaced by**: `formal/verus/past_product.rs` proves soundness, minimality, and completeness *relative to the supplied `Graph` and `initial` slice* (`valid_prefix(graph, initial@, trace)`). That the supplied `graph` is the complete user-state transition graph, that state IDs preserve whole-state identity (so `from == to` matches `UserStep::Stutter`), and that `check_model` rejects unsupported model features are outside the Verus proof and rely on the caller-side invariants audited above.
 
 ### 5. `MonitorBits` structural equality depends on canonical zeroed padding bits (Verified Invariant)
 - **Location**: `crates/spock_engine/src/past.rs:66-76`, `crates/spock_engine/src/past.rs:156`, `crates/spock_engine/src/past/product.rs:97-100`

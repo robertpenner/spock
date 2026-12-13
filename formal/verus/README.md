@@ -15,15 +15,16 @@ Verified properties (44 obligations, 0 errors, 0 `assume` / `admit` / `external_
    - `lemma_monitor_bits_ext`: two well-formed `MonitorBits` with identical bit readings at all `0..bit_count` have identical underlying `Vec<u64>` word arrays (`a.words@ == b.words@`), enabling bitwise equality (`==`) for stutter-idempotence.
 
 2. **Plan validation & slot bijection (`MonitorPlan::new`)**
-   - Accepted plans satisfy DAG acyclicity (`dag_valid`: every operand index is strictly less than its node index), valid root indices, and retention of every node read from the prior step (`Once`, `Historically`, `Since`, `Previously`, `WeakPreviously`, `PrevDistinct`).
-   - Assigned bit slots form a bijection between retained nodes and `0..bit_count` (in-bounds, injective, and surjective).
+   - Exact biconditional acceptance: `MonitorPlan::new` returns `Ok` if and only if `dag_valid(nodes@)` holds (every operand index is strictly less than its node index) and every root index is in bounds (`r < nodes.len()`). `Err(PlanError::InvalidRoot)` and `Err(PlanError::InvalidOperand)` carry concrete violating indices.
+   - Every node read from the prior step (`Once`, `Historically`, `Since`, `Previously`, `WeakPreviously`, `PrevDistinct`) is retained, and assigned bit slots form a bijection between retained nodes and `0..bit_count` (in-bounds, injective, and surjective).
 
 3. **One-step temporal recurrence soundness**
    - `lemma_once_recurrence`, `lemma_historically_recurrence`, `lemma_since_recurrence`, and `lemma_prev_distinct_recurrence` prove that the online 1-step latch recurrences match the full bounded-quantifier trace semantics on arbitrary finite traces.
 
-4. **Online monitor soundness (`initialize`, `advance`, `label`)**
+4. **Online monitor soundness & error provenance (`initialize`, `advance`, `label`)**
    - `MonitorPlan::initialize` produces `MonitorBits` whose every retained slot matches `satisfies_at(..., 0)`.
    - `MonitorPlan::advance` preserves the `bits_match_trace` invariant across every step `i - 1 -> i` (for both `UserStep::Change` and `UserStep::Stutter`) and matches the trace's actual state transition (`trace[i - 1] == trace[i]` iff `UserStep::Stutter`).
+   - `initialize` and `advance` return `Err(e)` only when `atom(&a)` actually returned `Err(e)` for some `Node::Atom(a)` in the plan.
    - `MonitorPlan::label` returns the exact `satisfies_at` truth value for every root formula.
 
 5. **Bitwise stutter-idempotence (`lemma_advance_stutter_idempotent`)**
@@ -34,19 +35,30 @@ Verified properties (44 obligations, 0 errors, 0 `assume` / `admit` / `external_
 
 Verifies the `always(pure_past)` product-automaton safety checker from [`crates/spock_engine/src/past/product.rs`](../../crates/spock_engine/src/past/product.rs) (`Graph`, `Product`, `check`, `discover`, `trace`), importing `past_monitor.rs` and composing with its verified monitor specs and recurrence lemmas.
 
-Verified properties (30 obligations in `past_product.rs`, 74 total across both modules, 0 errors, 0 `assume` / `admit` / `external_body`):
+Verified properties (36 obligations in `past_product.rs`, 80 total across both modules, 0 errors, 0 `assume` / `admit` / `external_body`):
 
-1. **Counterexample soundness**
+1. **Counterexample soundness & shortest-prefix minimality**
    - Every `Ok(Some(Failure { root, states }))` returns a valid finite execution prefix `states` of `graph` starting in `initial` (including explicit stutter self-loops) whose final step falsifies `plan`'s `root` formula (`!satisfies_at(..., states.len() - 1)`).
+   - **Shortest-prefix minimality**: every valid finite execution prefix `shorter` with `shorter.len() < states.len()` satisfies every root in `plan` at its final step (proved via BFS depth monotonicity in `Product::inv` and `lemma_bounded_all_roots_hold`).
 
-2. **Safety completeness**
-   - Every `Ok(None)` implies that every valid finite execution prefix of any length `>= 1` (including arbitrary stuttering at every state) satisfies every root in `plan` at its final step.
+2. **Safety completeness (relative to the supplied `Graph` and `initial`)**
+   - Every `Ok(None)` implies that every valid finite execution prefix of any length `>= 1` in `graph` starting in `initial` (including arbitrary stuttering at every state) satisfies every root in `plan` at its final step.
 
-3. **Parent-chain trace reconstruction (`Product::trace`)**
+3. **State-ID-ordered successor traversal**
+   - `expand_product_node` inserts the stutter edge `from` at the partition point `at` in `graph.adj[from]` (`others[..at]`, then `from`, then `others[at..]`), matching the production traversal order in `crates/spock_engine/src/past/product.rs`.
+
+4. **Parent-chain trace reconstruction (`Product::trace`)**
    - Terminates by strict decrease on parent indices and reconstructs the exact finite execution prefix witnessed by the product BFS.
 
-4. **Product-limit and atom-error preservation**
-   - Exceeding `limit` or encountering an atom evaluation error returns `Err(...)`, never `Ok(None)`.
+5. **Exact error postconditions**
+   - `Err(ProductError::InitialOutOfBounds(bad))` is returned if and only if some `initial[k] >= graph.num_states`, and `bad` is an out-of-bounds element of `initial`.
+   - `Err(ProductError::AtomError(e))` is witnessed by `atom_error_witness`: `atom(st, &a)` returned `Err(e)` for some valid state `st < graph.num_states` and some `Node::Atom(a)` in `plan`.
+   - `Err(ProductError::ProductLimitExceeded(lim))` implies `lim == limit`, and `Product::discover` returns it only when `nodes.len() >= limit`.
+
+### Proof Boundary (What Remains Outside Verus)
+
+- `past_product.rs` proves soundness, minimality, and completeness **relative to the supplied `Graph` and `initial` slice**. That the supplied graph is complete (no state/depth budget truncation, no POR, no COI dead-field projection), that state IDs preserve whole-state identity, and that `check_model` enforces model eligibility are outside the Verus proof (see `FINDINGS.md` §4).
+- These files are standalone Verus models that mirror `crates/spock_engine/src/past.rs` and `crates/spock_engine/src/past/product.rs` rather than compiling the production crate directly; correspondence between the Rust crate and the Verus models is maintained by inspection.
 
 ### `FINDINGS.md`
 
@@ -58,6 +70,6 @@ Running log of potential bugs, unchecked preconditions, and specification or tes
 # Verify past_monitor.rs standalone (44 verified, 0 errors)
 verus --triggers-mode silent formal/verus/past_monitor.rs
 
-# Verify past_product.rs + past_monitor.rs end-to-end (74 verified, 0 errors)
+# Verify past_product.rs + past_monitor.rs end-to-end (80 verified, 0 errors)
 verus --triggers-mode silent --rlimit 20 formal/verus/past_product.rs
 ```
