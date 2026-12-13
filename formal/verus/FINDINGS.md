@@ -75,3 +75,31 @@ Severity scale:
 - **Observation**: `Properties::lower` constructs the plan with `MonitorPlan::new(nodes, &roots).map_err(|err| Error::new(format!("invalid past monitor plan: {err:?}")).at(program.model.span))?`.
 - **Verification**: Proved unreachable in `formal/verus/past_lower.rs` (`lower_properties` discharges the `Err(_)` branch with `unreached()`): for modeled lowering outputs satisfying the node/leaf capacity preconditions, postorder lowering preserves `dag_valid(nodes@)` and every pushed root satisfies `root.0 < nodes@.len()`, which matches the exact `Ok` biconditional proved for `MonitorPlan::new` in `past_monitor.rs`.
 
+---
+
+## `crates/spock_engine/src/branch.rs` (`formal/verus/branch_ctl.rs`)
+
+### 8. `Check::ranks` universal (`AF`) countdown and `NEVER` sentinel assumptions (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/branch.rs:137-138`, `crates/spock_engine/src/branch.rs:169-203`, `crates/spock_engine/src/live.rs:73-89`, `crates/spock_engine/src/live.rs:130-136`
+- **Observation**:
+  1. When `all == true` (`AF` / `Inevitably`), `ranks` initializes `left[s] = self.next.successors(s).len()` (counting outgoing edges) and decrements `left[i] -= 1` once per edge in `self.prev.successors(t)` as each `t` is popped. Because `Graph::reverse` (`live.rs:130-136`) copies every edge with matching multiplicity, duplicate edges in both `next` and `prev` stay balanced; the actual countdown risk is mismatched edge multiplicities between `next` and `prev` (e.g., deduplicated `next` paired with non-deduplicated `prev` or vice versa).
+  2. `ranks` computes `ranks[i] = ranks[t as usize] + 1` and uses `NEVER = u32::MAX` as the unranked sentinel. A chain of `u32::MAX` states has maximum finite rank `u32::MAX - 1 < NEVER`, so aliasing `NEVER` or wrapping requires `u32::MAX + 1` states (impossible with `u32` state IDs `0..u32::MAX`, though `ranks` takes a `usize`-indexed slice).
+- **Verification of current callers**: `Graph::new` (`crates/spock_engine/src/live.rs:73-89`) strips self-edges, sorts, and deduplicates adjacency lists, and `Graph::reverse` (`live.rs:130-136`) preserves edge multiplicity.
+- **Surfaced by**: Proving `ranks_exact` in `formal/verus/branch_ctl.rs` uses the sufficient preconditions `Graph::wf()` (irreflexive, duplicate-free adjacency, and `num_states < u32::MAX`) and `is_reverse_of`, from which pigeonhole (`ranks[u] <= queue_pos < num_states < NEVER`) proves both overflow freedom and `ranks[i] != NEVER`.
+
+### 9. `Check::decide` and `Check::failure` index `ranks` / `truth` with `initial` state IDs without bounds checks (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/branch.rs:277`, `crates/spock_engine/src/branch.rs:281`, `crates/spock_engine/src/branch.rs:314-315`, `crates/spock_engine/src/branch.rs:320`, `crates/spock_engine/src/branch.rs:325`
+- **Observation**: Unlike `past::product::check` (which explicitly checks `initial` bounds and returns an error), `Check::decide` and `Check::failure` index `ranks[s as usize]` and `truth[s as usize]` directly for every `s` in `initial`.
+- **Consequence**: Passing an out-of-bounds state ID in `initial` panics with an index-out-of-bounds error. Safe under current callers (`search.rs` constructs `initial` from IDs interned into the same `Graph`).
+- **Surfaced by**: Proving `Check::decide` and `Check::failure` in `formal/verus/branch_ctl.rs` required `forall |i| initial@[i] < self.next.num_states` as an explicit precondition.
+
+### 10. `.expect(...)` panics in `Check::shortest` and `Check::avoiding` are unreachable (Verified Invariant)
+- **Location**: `crates/spock_engine/src/branch.rs:262`, `crates/spock_engine/src/branch.rs:350`
+- **Observation**:
+  - `Check::shortest` unwraps `.expect("a step toward a ranked target")` when descending from `ranks[s]` to `ranks[s] - 1`.
+  - `Check::avoiding` unwraps `.expect("a step that avoids the AF goal within the remaining budget")` when stepping from a state with `!within(ranks[s], budget)` to a successor with `!within(ranks[t], next_budget)`.
+- **Verification**: Both `.expect(...)` branches are proved unreachable (`unreached()`) in `formal/verus/branch_ctl.rs`:
+  - `ranks_exact` guarantees that every state `s` with `0 < ranks[s] < NEVER` in EF mode has at least one successor `t` with `ranks[t] == ranks[s] - 1`.
+  - `ranks_exact` in AF mode guarantees that if every successor of a non-deadlock state `s` satisfied `within(ranks[t], next_budget)`, then `ranks[s]` would satisfy `within(ranks[s], budget)`, contradicting the loop invariant.
+
+
