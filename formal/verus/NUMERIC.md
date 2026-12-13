@@ -6,9 +6,9 @@ Standalone [Verus](https://github.com/verus-lang/verus) verification modules for
 
 ### `float_bits.rs`
 
-Verifies the software bit-packing and canonical value operations from [`crates/spock_ir/src/float.rs`](../../crates/spock_ir/src/float.rs) (`f16_to_f64`, `f64_to_f16`, `f8e4m3fn_to_f64`, `f64_to_f8e4m3fn`, `FloatVal::from_bits`, `negate`, `abs`, and `total_cmp_key`).
+Verifies the software bit-packing, single-rounding `f16`/`f8` rounding kernels, and canonical value operations from [`crates/spock_ir/src/float.rs`](../../crates/spock_ir/src/float.rs) (`f16_to_f64`, `f64_to_f16`, `f8e4m3fn_to_f64`, `f64_to_f8e4m3fn`, `round_q_to_f16`, `round_q_to_f8e4m3fn`, `FloatVal::from_bits`, `negate`, `abs`, and `total_cmp_key`).
 
-Verified properties (138 obligations, 0 errors, 0 `assume` / `admit` / `external_body`):
+Verified properties (255 obligations, 0 errors, 0 `assume` / `admit` / `external_body`):
 
 1. **Shift-safety, panic-freedom, and canonical NaN across all `2^64` inputs**
    - `f64_bits_to_f16` and `f64_bits_to_f8e4m3fn` execute without shift overflow or arithmetic panic on every `u64` bit pattern, and always produce canonical NaN (`0x7E00` for `f16`, `0x7F` for `f8e4m3fn`) when the input is NaN.
@@ -20,9 +20,13 @@ Verified properties (138 obligations, 0 errors, 0 `assume` / `admit` / `external
    - `negate` preserves `wf()`, fixes NaN, and is an involution (`negate(negate(x)) == x`) across all four widths (`f8`, `f16`, `f32`, `f64`).
    - `abs` preserves `wf()`, is idempotent (`abs(abs(x)) == abs(x)`), and satisfies `abs(negate(x)) == abs(x)`.
    - `lemma_total_cmp_key_injective`: `total_cmp_key` is injective on well-formed values of the same width, proving `Ord` agrees with `Eq`.
-4. **Machine-checked double-rounding witnesses (`parse_literal` defect)**
+4. **Machine-checked double-rounding witnesses (legacy `f64`-intermediate defect)**
    - `lemma_f16_double_rounding_witness`: proves the exact rational `1.0004882812500000001` sits strictly above the `f16` midpoint `1 + 2^-11` (`1.00048828125`) and strictly below the `f64` tie threshold `(1 + 2^-11) + 2^-53`, so parsing via `f64` rounds down to `0x3FF0_0200_0000_0000` and `f64_bits_to_f16` returns `0x3C00` (`1.0`) instead of `0x3C01` (`1 + 2^-10`).
    - `lemma_f8_double_rounding_witness`: proves `1.0625000000000000001` sits strictly above the `f8` midpoint `1 + 2^-4` (`1.0625`) and strictly below `(1 + 2^-4) + 2^-53`, so parsing via `f64` produces `0x3FF1_0000_0000_0000` and `f64_bits_to_f8e4m3fn` returns `0x38` (`1.0`) instead of `0x39` (`1.125`).
+5. **Exact single-rounding optimality for `round_q_to_f16` and `round_q_to_f8e4m3fn`**
+   - `round_q_to_f16(neg, q, inexact)` and `round_q_to_f8e4m3fn(neg, q, inexact)` are panic-free, preserve canonical encoding (`spec_canonical_f16` / `spec_canonical_f8`), and satisfy the exact mathematical round-to-nearest-ties-to-even predicates `spec_is_rne_f16_mag` and `spec_is_rne_f8` across all `q: u64` and `inexact: bool` (including subnormal carries, normal carries, `f16` overflow at `>= 65520`, and `f8` overflow strictly above `464` with the tie at `464` rounding down to `448 = 0x7E`).
+   - `lemma_f16_val_mono` and `lemma_f8_val_mono`: prove strict monotonicity of decoded magnitudes across all finite `f16` (`0x0000..=0x7BFF`) and `f8` (`0x00..=0x7E`) bit patterns.
+   - `prove_single_rounding_witnesses`: proves that the exact scaled-decimal-to-`(q, inexact)` conversion followed by `round_q_to_f16` / `round_q_to_f8e4m3fn` yields `0x3C01` for `1.0004882812500000001f16`, `0x6801` (`2050.0`) for `2049 + 2^-42`, and `0x39` (`1.125`) for `1.0625000000000000001f8`.
 
 ### `rational.rs`
 
@@ -45,14 +49,14 @@ Verified properties (104 obligations, 0 errors, 0 `assume` / `admit` / `external
 ## Proof Boundary (What Remains Outside Verus)
 
 - These files are standalone Verus models mirroring `crates/spock_ir/src/float.rs` and `crates/spock_ir/src/rational.rs`, not compiled into the Cargo workspace. Correspondence between the production crate functions and the Verus mirrors is maintained by inspection.
-- In `float_bits.rs`, `f64::from_bits` / `f64::to_bits` conversions are modeled directly on `u64` bit patterns; Rust's `str::parse::<f64>()` decimal parser is represented by its IEEE 754 round-to-nearest-even interval bounds in the two double-rounding witness lemmas.
+- In `float_bits.rs`, `f64::from_bits` / `f64::to_bits` conversions are modeled directly on `u64` bit patterns, and the single-rounding proofs cover `round_q_to_f16` / `round_q_to_f8e4m3fn` plus the exact `u128` division witnesses; decimal string tokenization (`parse_scaled_decimal`) is verified by exhaustive Rust unit tests in `crates/spock_ir/src/float.rs` across all finite `f8` and `f16` bit patterns and midpoints.
 - In `rational.rs`, `i128::div_euclid` and `i128::rem_euclid` (used in `floor` and `ceil`) are expanded to their exact Rust stdlib definitions over `/` and `%` for `d > 0` so no `assume_specification` is required.
 - Downstream consumers of `Rational` and `FloatVal` (such as constant folding in `spock_ir`, SMT encoding in `spock_smt`, and trace serialization in `spock-trace`) are outside these kernel proofs.
 
 ## Running Verification
 
 ```bash
-# Verify float_bits.rs (138 verified, 0 errors)
+# Verify float_bits.rs (255 verified, 0 errors)
 verus --triggers-mode silent --rlimit 20 formal/verus/float_bits.rs
 
 # Verify rational.rs (104 verified, 0 errors)
