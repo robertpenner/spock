@@ -103,6 +103,22 @@ Verified properties (65 obligations, 0 errors, 0 `assume` / `admit` / `external_
    - For `Possibly(k)` / `PossiblyFair(k)` with non-empty `initial`, `Decision::Witness` returns a shortest valid reachability path across all initial states (within budget `k` and ending in a fair target for `PossiblyFair`).
    - For `Always(k)` failures, `Decision::Fails` returns a shortest bad-state prefix across all initial states; for `Inevitably(k)` failures, it returns a valid avoiding path (`Cycle`, `Deadlock`, or budget-exhausted `Diagnostic`); for all other failures, it returns a failing initial state.
 
+### `live_graph.rs`
+
+Verifies the compressed-sparse-row (CSR) transition graph from [`crates/spock_engine/src/live.rs`](../../crates/spock_engine/src/live.rs) (`Graph::new`, `Graph::reverse`, `Graph::steps`, `Graph::step`), discharging the `Graph::wf()` and `is_reverse_of` proof boundary assumed by `branch_ctl.rs`.
+
+Verified properties (64 obligations, 0 errors, 0 `assume` / `admit` / `external_body`):
+
+1. **CSR construction, sorting, and in-place compaction (`Graph::new`)**
+   - Counting-sort bucketing by source, per-bucket insertion sort (`sort_slice`), and in-place deduplication (`dedup_sorted_into`) produce a valid CSR (`Graph::wf()`) with strictly increasing, irreflexive, in-range rows.
+   - Exact edge relation: `g.has_edge(s, t)` holds if and only if `(s, t)` with `s != t` occurs in `steps`.
+
+2. **CSR transpose (`Graph::reverse`)**
+   - Counting-sort transpose preserves strict row ordering and irreflexivity without re-sorting, and satisfies `rev.has_edge(t, s) <==> self.has_edge(s, t)` for all `0 <= s, t < states`.
+
+3. **Sorted stutter insertion (`Graph::steps`, `Graph::step`)**
+   - `Graph::partition_point_row` computes the unique split index where `row[..at] < s < row[at..]`, so `Graph::steps(s)` returns a strictly increasing sequence containing `self.row(s) ∪ {s}` and `Graph::step(s, k)` indexes that exact sequence.
+
 ### Proof Boundary (What Remains Outside Verus)
 
 - `past_product.rs` proves soundness, minimality, and completeness **relative to the supplied `Graph` and `initial` slice**. That the supplied graph is complete (no state/depth budget truncation, no POR, no COI dead-field projection), that state IDs preserve whole-state identity, and that `check_model` enforces model eligibility are outside the Verus proof (see `FINDINGS.md` §4).
@@ -127,4 +143,7 @@ verus --triggers-mode silent --rlimit 20 formal/verus/past_product.rs
 
 # Verify branch_ctl.rs standalone (65 verified, 0 errors)
 verus --triggers-mode silent --rlimit 20 formal/verus/branch_ctl.rs
+
+# Verify live_graph.rs standalone (64 verified, 0 errors)
+verus --triggers-mode silent --rlimit 20 formal/verus/live_graph.rs
 ```

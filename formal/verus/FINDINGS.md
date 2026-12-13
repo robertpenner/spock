@@ -102,4 +102,24 @@ Severity scale:
   - `ranks_exact` guarantees that every state `s` with `0 < ranks[s] < NEVER` in EF mode has at least one successor `t` with `ranks[t] == ranks[s] - 1`.
   - `ranks_exact` in AF mode guarantees that if every successor of a non-deadlock state `s` satisfied `within(ranks[t], next_budget)`, then `ranks[s]` would satisfy `within(ranks[s], budget)`, contradicting the loop invariant.
 
+---
+
+## `crates/spock_engine/src/live.rs` (`formal/verus/live_graph.rs`)
+
+### 11. `Graph::new` does not validate endpoint bounds or pre-dedup non-self edge count against `u32::MAX` (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/live.rs:64-101`, `crates/spock_engine/src/live.rs:117-136`
+- **Observation**:
+  1. `Graph::new(states, steps)` indexes `start[from as usize + 1] += 1` directly for every non-self edge `(from, to)`, and does not check `to < states`. An out-of-range `from` panics immediately in `Graph::new`, while an out-of-range `to` can survive `Graph::new` and later panic in `Graph::reverse` when indexing `start[to as usize + 1]`.
+  2. `Graph::new` stores bucket counts and prefix sums in `Vec<u32>` (`start[from as usize + 1] += 1`, `start[s + 1] += start[s]`) **before** deduplication. Even if the final deduplicated CSR fits in `u32`, a duplicate-heavy `steps` slice with more than `u32::MAX` non-self entries overflows `u32` (panicking in debug builds or silently wrapping in release builds).
+- **Consequence**: Safe under current callers (`search.rs` interns state IDs `< states` and builds `steps` from bounded exploration), but any caller passing untrusted or duplicate-heavy edge lists relies on these unchecked preconditions.
+- **Surfaced by**: Proving `Graph::new` in `formal/verus/live_graph.rs` required `states < u32::MAX`, `forall |k| steps[k].0 < states && steps[k].1 < states`, and `count_non_self(steps@, steps@.len()) <= u32::MAX` as explicit preconditions.
+
+### 12. `Graph::new` + `Graph::reverse` discharge `branch_ctl.rs`'s `Graph::wf()` and `is_reverse_of` boundary (Verified Invariant)
+- **Location**: `crates/spock_engine/src/live.rs:56-175`
+- **Verification**: `formal/verus/live_graph.rs` (64 verified, 0 errors) proves that:
+  - `Graph::new` produces a valid CSR (`start[0] == 0`, monotone `start`, `start[states] == succ.len()`) whose every row is strictly increasing (sorted, duplicate-free), irreflexive (`t != s`), and in-range (`t < states`), and whose edge relation equals the exact set of distinct non-self pairs in `steps`.
+  - `Graph::reverse` produces a valid CSR whose rows are strictly increasing and irreflexive without re-sorting, and satisfies `rev.has_edge(t, s) <==> self.has_edge(s, t)`.
+  - `Graph::steps` (`partition_point(|&to| to < s)`) inserts the stutter self-loop `s` in exact sorted order, yielding a strictly increasing sequence containing `self.row(s)` union `{s}` and matching `Graph::step` (`partition_point` index lookup).
+
+
 
