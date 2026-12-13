@@ -327,8 +327,6 @@ describe("spock-trace", () => {
       count: 3,
       big: 42n,
       undef: undefined,
-      nan: Number.NaN,
-      inf: Infinity,
       fn: () => {},
       buf: Buffer.from("abc"),
       sock: new FakeSocket(),
@@ -342,6 +340,8 @@ describe("spock-trace", () => {
       cyclic: { a: 1 },
       nested: { keep: true },
     });
+    assert.throws(() => sanitizeState({ nan: Number.NaN }), RangeError);
+    assert.throws(() => sanitizeState({ inf: Infinity }), RangeError);
   });
 
   test("createTrace validates strictly and snapshots immutably", () => {
@@ -480,30 +480,24 @@ describe("spock-trace", () => {
     assert.deepEqual(fallback, { response: { state: { action: "inc", args: [2] } }, quit: false });
   });
 
-  test("characterization (#2): sanitizeState omits non-finite floats and finite floats with |x| >= 2^53", () => {
-    // Follow-up fix contract: typed float transport should preserve NaN, +/-Infinity,
-    // negative zero, and finite binary64 values with |x| >= 2^53 (and fail loudly rather
-    // than silently omitting required observable fields).
+  test("characterization (#2): sanitizeState rejects non-finite floats and unsafe integers", () => {
+    for (const bad of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      2 ** 53,
+      -(2 ** 53),
+      1e20,
+      Number.MAX_VALUE,
+    ]) {
+      assert.throws(() => sanitizeState({ x: bad }), RangeError);
+    }
+
     const clean = sanitizeState({
-      nan: Number.NaN,
-      posInf: Number.POSITIVE_INFINITY,
-      negInf: Number.NEGATIVE_INFINITY,
-      twoPow53: 2 ** 53,
-      negTwoPow53: -(2 ** 53),
-      largeFloat: 1e20,
-      maxFinite: Number.MAX_VALUE,
       negZero: -0,
       half: 0.5,
       safeInt: 42,
     });
-
-    assert.equal("nan" in clean, false);
-    assert.equal("posInf" in clean, false);
-    assert.equal("negInf" in clean, false);
-    assert.equal("twoPow53" in clean, false);
-    assert.equal("negTwoPow53" in clean, false);
-    assert.equal("largeFloat" in clean, false);
-    assert.equal("maxFinite" in clean, false);
 
     assert.equal(clean.half, 0.5);
     assert.equal(clean.safeInt, 42);
@@ -512,7 +506,7 @@ describe("spock-trace", () => {
     assert.equal(JSON.stringify({ negZero: clean.negZero }), '{"negZero":0}');
   });
 
-  test("characterization (#2): spock trace false-passes omitted large floats and rejects JS -0 against -0.0f64", async () => {
+  test("characterization (#2): observeEmitter rejects unsafe integers instead of false-passing", async () => {
     const dir = mkdtempSync(join(tmpdir(), "spock-trace-float-char-"));
     const specPath = join(dir, "float_obs.spock");
     writeFileSync(
@@ -537,21 +531,22 @@ describe("spock-trace", () => {
       assert.throws(() => createTrace({ x: Number.MAX_VALUE }), /not a safe integer/);
 
       // Observer/sanitizer path: observing x = 1e20 against State::to_one (x = 1.0f64)
-      // must fail conformance once float transport is fixed. Today sanitizeState drops x
-      // because Number.isInteger(1e20) is true while Number.isSafeInteger(1e20) is false,
-      // turning the field into Seen::Unknown so `spock trace` reports a false match.
+      // now fails loudly with RangeError instead of dropping x into Seen::Unknown.
       const emitter = new EventEmitter();
-      const falsePass = await expectConforms(
-        specPath,
-        "m",
-        { daemon: false, partial: true },
-        (rec) => {
-          rec.init({ x: 0 });
-          rec.observeEmitter(emitter, ["to_one"]);
-          emitter.emit("to_one", { x: 1e20 });
-        },
+      await assert.rejects(
+        () =>
+          expectConforms(
+            specPath,
+            "m",
+            { daemon: false, partial: true },
+            (rec) => {
+              rec.init({ x: 0 });
+              rec.observeEmitter(emitter, ["to_one"]);
+              emitter.emit("to_one", { x: 1e20 });
+            },
+          ),
+        RangeError,
       );
-      assert.equal(falsePass.outcome.kind, "matches");
 
       // Follow-up fix contract: observing JS -0 against State::to_neg_zero (x = -0.0f64)
       // must match via an exact float wire encoding. Today JSON.stringify(-0) emits 0,

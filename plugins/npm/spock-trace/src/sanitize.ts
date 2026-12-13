@@ -11,17 +11,29 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
 
 /**
  * Convert an arbitrary JS runtime value into a safe Spock JSON value, or {@link SKIP}
- * if it is a non-JSON runtime object (functions, symbols, undefined, NaN/Infinity,
- * Buffers/TypedArrays, circular references, or framework class instances such as
- * Sockets, Requests, or Docs).
+ * if it is a non-JSON runtime object (functions, symbols, undefined, Buffers/TypedArrays,
+ * circular references, or framework class instances such as Sockets, Requests, or Docs).
+ *
+ * Non-finite numbers (`NaN`, `Infinity`, `-Infinity`) and unsafe integers (`|x| >= 2^53`)
+ * throw {@link RangeError} instead of returning {@link SKIP}, matching `createTrace` so
+ * numeric failures cannot be silently dropped into `Seen::Unknown` wildcards.
  */
-export function sanitizeValue(value: unknown, seen: Set<object> = new Set()): unknown {
+/** @internal */
+export function sanitizeValueAt(value: unknown, seen: Set<object>, path: string): unknown {
   if (value === null || typeof value === "boolean" || typeof value === "string") {
     return value;
   }
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) return SKIP;
-    if (Number.isInteger(value) && !Number.isSafeInteger(value)) return SKIP;
+    if (!Number.isFinite(value)) {
+      throw new RangeError(
+        `spock-trace: ${path} is ${String(value)} (non-finite numbers cannot be represented in JSON; JSON.stringify encodes them as null)`,
+      );
+    }
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      throw new RangeError(
+        `spock-trace: ${path} is not a safe integer (${String(value)})`,
+      );
+    }
     return value;
   }
   if (typeof value === "bigint") {
@@ -57,47 +69,61 @@ export function sanitizeValue(value: unknown, seen: Set<object> = new Set()): un
   }
   if (value instanceof Set) {
     seen.add(value);
-    const out: unknown[] = [];
-    for (const item of value) {
-      const clean = sanitizeValue(item, seen);
-      if (clean === SKIP) {
-        seen.delete(value);
-        return SKIP;
+    try {
+      let hasSkipped = false;
+      const out: unknown[] = [];
+      let index = 0;
+      for (const item of value) {
+        const clean = sanitizeValueAt(item, seen, `${path}[${index}]`);
+        if (clean === SKIP) {
+          hasSkipped = true;
+        } else if (!hasSkipped) {
+          out.push(clean);
+        }
+        index += 1;
       }
-      out.push(clean);
+      return hasSkipped ? SKIP : out;
+    } finally {
+      seen.delete(value);
     }
-    seen.delete(value);
-    return out;
   }
   if (value instanceof Map) {
     seen.add(value);
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of value.entries()) {
-      const clean = sanitizeValue(v, seen);
-      if (clean !== SKIP) {
-        out[String(k)] = clean;
+    try {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of value.entries()) {
+        const key = String(k);
+        const clean = sanitizeValueAt(v, seen, `${path}.${key}`);
+        if (clean !== SKIP) {
+          out[key] = clean;
+        }
       }
+      return out;
+    } finally {
+      seen.delete(value);
     }
-    seen.delete(value);
-    return out;
   }
   if (Array.isArray(value)) {
     seen.add(value);
-    const out: unknown[] = [];
-    for (let i = 0; i < value.length; i += 1) {
-      if (!(i in value)) {
-        seen.delete(value);
-        return SKIP;
+    try {
+      let hasSkipped = false;
+      const out: unknown[] = [];
+      for (let i = 0; i < value.length; i += 1) {
+        if (!(i in value)) {
+          hasSkipped = true;
+          continue;
+        }
+        const clean = sanitizeValueAt(value[i], seen, `${path}[${i}]`);
+        if (clean === SKIP) {
+          hasSkipped = true;
+        } else if (!hasSkipped) {
+          out.push(clean);
+        }
       }
-      const clean = sanitizeValue(value[i], seen);
-      if (clean === SKIP) {
-        seen.delete(value);
-        return SKIP;
-      }
-      out.push(clean);
+      return hasSkipped ? SKIP : out;
+    } finally {
+      seen.delete(value);
     }
-    seen.delete(value);
-    return out;
   }
 
   // Drop non-plain runtime class instances (Sockets, Requests, Docs, Streams, etc.)
@@ -106,33 +132,41 @@ export function sanitizeValue(value: unknown, seen: Set<object> = new Set()): un
   }
 
   seen.add(value);
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) {
-    const clean = sanitizeValue(value[key], seen);
-    if (clean !== SKIP) {
-      out[key] = clean;
+  try {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      const clean = sanitizeValueAt(value[key], seen, `${path}.${key}`);
+      if (clean !== SKIP) {
+        out[key] = clean;
+      }
     }
+    return out;
+  } finally {
+    seen.delete(value);
   }
-  seen.delete(value);
-  return out;
+}
+
+export function sanitizeValue(value: unknown, seen: Set<object> = new Set()): unknown {
+  return sanitizeValueAt(value, seen, "value");
 }
 
 /**
- * Sanitize an object into a clean plain {@link TraceState}, dropping non-JSON values
- * (undefined, functions, NaN/Infinity, Buffers, circular references, and nested class instances).
+ * Sanitize an object into a clean plain {@link TraceState}, dropping non-JSON runtime values
+ * (undefined, functions, Buffers, circular references, and nested class instances) while
+ * throwing {@link RangeError} on non-finite numbers (`NaN`, `+/-Infinity`) and unsafe integers.
  */
 export function sanitizeState(value: unknown): TraceState {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return {};
   }
   if (value instanceof Map) {
-    const clean = sanitizeValue(value);
+    const clean = sanitizeValueAt(value, new Set(), "state");
     return isPlainObject(clean) ? clean : {};
   }
   const seen = new Set<object>([value]);
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(value as Record<string, unknown>)) {
-    const clean = sanitizeValue((value as Record<string, unknown>)[key], seen);
+    const clean = sanitizeValueAt((value as Record<string, unknown>)[key], seen, `state.${key}`);
     if (clean !== SKIP) {
       out[key] = clean;
     }

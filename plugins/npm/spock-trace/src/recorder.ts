@@ -4,11 +4,12 @@ import {
   captureConsole as rawCaptureConsole,
   createOtelSpanProcessor as rawCreateOtelSpanProcessor,
   defaultRecordMapper,
+  registerTargetErrorSink,
   tryExtractLogObject,
 } from "./adapters.js";
 import { assertConforms as runAssertConforms, checkTrace as runCheckTrace } from "./runner.js";
 import { isPlainObject, sanitizeState } from "./sanitize.js";
-import { createTrace } from "./trace.js";
+import { createGuardedTrace } from "./trace.js";
 import type {
   AsyncIsolationMode,
   ChannelMapper,
@@ -39,15 +40,84 @@ export function getActiveRecorder(): Recorder | undefined {
   return recorderStorage.getStore();
 }
 
+function snapshotBindingValue(value: unknown, clones: WeakMap<object, unknown>): unknown {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  const existing = clones.get(value);
+  if (existing !== undefined) {
+    return existing;
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = new Array(value.length);
+    clones.set(value, out);
+    for (let i = 0; i < value.length; i += 1) {
+      if (i in value) {
+        out[i] = snapshotBindingValue(value[i], clones);
+      }
+    }
+    return out;
+  }
+  if (value instanceof Set) {
+    const out = new Set<unknown>();
+    clones.set(value, out);
+    for (const item of value) {
+      out.add(snapshotBindingValue(item, clones));
+    }
+    return out;
+  }
+  if (value instanceof Map) {
+    const out = new Map<unknown, unknown>();
+    clones.set(value, out);
+    for (const [k, v] of value.entries()) {
+      out.set(k, snapshotBindingValue(v, clones));
+    }
+    return out;
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    clones.set(value, out);
+    for (const key of Object.keys(value)) {
+      out[key] = snapshotBindingValue(value[key], clones);
+    }
+    return out;
+  }
+  return value;
+}
+
+function snapshotBindings(bindings: TraceState): TraceState {
+  if (typeof bindings !== "object" || bindings === null || Array.isArray(bindings)) {
+    return {};
+  }
+  const clones = new WeakMap<object, unknown>();
+  const out: Record<string, unknown> = {};
+  clones.set(bindings, out);
+  for (const key of Object.keys(bindings)) {
+    out[key] = snapshotBindingValue(bindings[key], clones);
+  }
+  return out;
+}
+
 function attachEvent(
   emitter: EventSourceLike,
   event: string,
   listener: (...args: any[]) => void,
+  onError: (err: unknown) => void,
 ): () => void {
+  // Capture listener exceptions across all emitter APIs (including EventTarget
+  // and Node MessagePort, which exposes both on/off and addEventListener) so
+  // errors cannot escape as async uncaughtExceptions or leave a passing prefix.
+  const guarded = (...args: any[]): void => {
+    try {
+      listener(...args);
+    } catch (err) {
+      onError(err);
+    }
+  };
   if ("on" in emitter && typeof emitter.on === "function" && "off" in emitter && typeof emitter.off === "function") {
-    emitter.on(event, listener);
+    emitter.on(event, guarded);
     return () => {
-      emitter.off(event, listener);
+      emitter.off(event, guarded);
     };
   }
   if (
@@ -56,9 +126,9 @@ function attachEvent(
     "removeListener" in emitter &&
     typeof emitter.removeListener === "function"
   ) {
-    emitter.addListener(event, listener);
+    emitter.addListener(event, guarded);
     return () => {
-      emitter.removeListener(event, listener);
+      emitter.removeListener(event, guarded);
     };
   }
   if (
@@ -67,9 +137,9 @@ function attachEvent(
     "removeEventListener" in emitter &&
     typeof emitter.removeEventListener === "function"
   ) {
-    emitter.addEventListener(event, listener);
+    emitter.addEventListener(event, guarded);
     return () => {
-      emitter.removeEventListener(event, listener);
+      emitter.removeEventListener(event, guarded);
     };
   }
   throw new TypeError(
@@ -83,9 +153,18 @@ class SpockRecorder implements Recorder {
   readonly #isolateAsync: AsyncIsolationMode;
   readonly #cleanups: Array<() => void> = [];
   #closed = false;
+  #captureError: unknown = undefined;
+  #hasCaptureError = false;
 
   constructor(options?: RecorderOptions | undefined) {
-    this.trace = createTrace();
+    this.trace = createGuardedTrace(() => {
+      if (this.#hasCaptureError) {
+        throw this.#captureError;
+      }
+    });
+    const recordError = (err: unknown): void => this.#recordCaptureError(err);
+    registerTargetErrorSink(this, recordError);
+    registerTargetErrorSink(this.trace, recordError);
     this.#actionsOnly = options?.fields === false;
     this.#isolateAsync = options?.isolateAsync ?? "auto";
 
@@ -161,22 +240,36 @@ class SpockRecorder implements Recorder {
     return active === undefined || active === this;
   }
 
+  #recordCaptureError(err: unknown): void {
+    if (!this.#hasCaptureError) {
+      this.#hasCaptureError = true;
+      this.#captureError = err;
+    }
+  }
+
   subscribeChannel(channelName: string, mapper?: ChannelMapper | undefined): () => void {
     const handler = (message: unknown, name: string | symbol): void => {
       if (!this.#shouldAcceptChannelEvent()) return;
-      const nameStr = typeof name === "string" ? name : String(name);
-      if (mapper !== undefined) {
-        const mapped = mapper(message, nameStr);
-        if (mapped !== null && mapped !== undefined) {
-          this.record(mapped);
+      try {
+        const nameStr = typeof name === "string" ? name : String(name);
+        if (mapper !== undefined) {
+          const mapped = mapper(message, nameStr);
+          if (mapped !== null && mapped !== undefined) {
+            this.record(mapped);
+          }
+          return;
         }
-        return;
-      }
-      if (isPlainObject(message)) {
-        const mapped = defaultRecordMapper(message, { fields: !this.#actionsOnly });
-        if (mapped !== null) {
-          this.record(mapped);
+        if (isPlainObject(message)) {
+          const mapped = defaultRecordMapper(message, { fields: !this.#actionsOnly });
+          if (mapped !== null) {
+            this.record(mapped);
+          }
         }
+      } catch (err) {
+        // Node's diagnostics_channel.publish() traps subscriber exceptions and
+        // rethrows them asynchronously as uncaughtException. Capture the first
+        // error so trace reads and conformance checks reject cleanly.
+        this.#recordCaptureError(err);
       }
     };
 
@@ -266,7 +359,9 @@ class SpockRecorder implements Recorder {
             this.step(event, state);
           }
         };
-        unsubs.push(attachEvent(emitter, event, listener));
+        unsubs.push(
+          attachEvent(emitter, event, listener, (err) => this.#recordCaptureError(err)),
+        );
       }
     } else {
       for (const [event, handler] of Object.entries(handlersOrEvents)) {
@@ -277,7 +372,9 @@ class SpockRecorder implements Recorder {
             this.record(mapped);
           }
         };
-        unsubs.push(attachEvent(emitter, event, listener));
+        unsubs.push(
+          attachEvent(emitter, event, listener, (err) => this.#recordCaptureError(err)),
+        );
       }
     }
 
@@ -292,6 +389,7 @@ class SpockRecorder implements Recorder {
   }
 
   logger(options?: RecorderLoggerOptions | undefined): StructuredLogger {
+    const actionsOnly = this.#actionsOnly;
     const makeLogger = (bindings: TraceState): StructuredLogger => {
       const emit = (...args: unknown[]): void => {
         if (this.#closed) return;
@@ -302,7 +400,7 @@ class SpockRecorder implements Recorder {
             const merged = { action: args[0], ...bindings };
             const mapped = options?.mapper
               ? options.mapper(merged)
-              : defaultRecordMapper(merged, { fields: !this.#actionsOnly });
+              : defaultRecordMapper(merged, { fields: !actionsOnly });
             if (mapped !== null && mapped !== undefined) {
               this.record(mapped);
             }
@@ -312,7 +410,7 @@ class SpockRecorder implements Recorder {
         const merged = { ...bindings, ...extracted };
         const mapped = options?.mapper
           ? options.mapper(merged)
-          : defaultRecordMapper(merged, { fields: !this.#actionsOnly });
+          : defaultRecordMapper(merged, { fields: !actionsOnly });
         if (mapped !== null && mapped !== undefined) {
           this.record(mapped);
         }
@@ -325,12 +423,12 @@ class SpockRecorder implements Recorder {
         warn: emit,
         error: emit,
         child(extra: TraceState): StructuredLogger {
-          return makeLogger({ ...bindings, ...sanitizeState(extra) });
+          return makeLogger({ ...bindings, ...snapshotBindings(extra) });
         },
       };
     };
 
-    return makeLogger(options?.bindings ? sanitizeState(options.bindings) : {});
+    return makeLogger(options?.bindings ? snapshotBindings(options.bindings) : {});
   }
 
   captureConsole(options?: Omit<ConsoleCaptureOptions, "target"> | undefined): ConsoleCapture {
