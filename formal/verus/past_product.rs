@@ -20,7 +20,7 @@ pub mod past_monitor;
 
 use vstd::prelude::*;
 use past_monitor::{
-    MonitorBits, MonitorPlan, UserStep, lemma_monitor_bits_ext, satisfies_at,
+    MonitorBits, MonitorPlan, Node, UserStep, lemma_monitor_bits_ext, satisfies_at,
 };
 
 verus! {
@@ -155,6 +155,10 @@ impl<'a, A> Product<'a, A> {
         &&& self.nodes@.len() == self.parents@.len()
         &&& self.nodes@.len() == self.witness_traces@.len()
         &&& self.nodes@.len() <= self.limit
+        &&& forall |i: int, j: int|
+            0 <= i <= j < self.nodes@.len()
+            ==> (#[trigger] self.witness_traces@[i]).len()
+                <= (#[trigger] self.witness_traces@[j]).len()
         &&& forall |idx: int| 0 <= idx < self.nodes@.len() ==> {
             let (st, bits) = #[trigger] self.nodes@[idx];
             let tr = self.witness_traces@[idx];
@@ -215,12 +219,37 @@ impl<'a, A> Product<'a, A> {
             ),
             forall |r: int| 0 <= r < self.plan.roots@.len() ==>
                 self.nodes@[idx].1.bit_at(self.plan.roots@[r] as int),
+            match self.parents@[idx] {
+                None => self.witness_traces@[idx] == seq![self.nodes@[idx].0],
+                Some(p) =>
+                    (p as int) < idx
+                        && self.witness_traces@[idx]
+                            == self.witness_traces@[p as int].push(self.nodes@[idx].0),
+            },
+    {
+        reveal(Product::inv);
+    }
+
+    proof fn lemma_inv_depth_mono(
+        &self,
+        graph: &Graph,
+        initial: Seq<u32>,
+        eval_atom: spec_fn(A, u32) -> bool,
+        i: int,
+        j: int,
+    )
+        requires
+            self.inv(graph, initial, eval_atom),
+            0 <= i <= j < self.nodes@.len(),
+        ensures
+            self.witness_traces@[i].len() <= self.witness_traces@[j].len(),
     {
         reveal(Product::inv);
     }
 
     /// Every discovered state at index `idx < expanded` has all of its product
-    /// successors (every `graph.is_edge(from, to)`) already present in `self.nodes`.
+    /// successors (every `graph.is_edge(from, to)`) already present in `self.nodes`
+    /// at depth at most `witness_traces[idx].len() + 1`.
     #[verifier::opaque]
     spec fn closed_up_to(
         &self,
@@ -234,6 +263,7 @@ impl<'a, A> Product<'a, A> {
             ==> exists |k: int|
                 0 <= k < self.nodes@.len()
                     && (#[trigger] self.nodes@[k]).0 == to
+                    && self.witness_traces@[k].len() <= self.witness_traces@[idx].len() + 1
                     && self.plan.bits_match_trace(
                         &self.nodes@[k].1,
                         self.witness_traces@[idx].push(to),
@@ -259,6 +289,7 @@ impl<'a, A> Product<'a, A> {
             exists |k: int|
                 0 <= k < self.nodes@.len()
                     && (#[trigger] self.nodes@[k]).0 == to
+                    && self.witness_traces@[k].len() <= self.witness_traces@[idx].len() + 1
                     && self.plan.bits_match_trace(
                         &self.nodes@[k].1,
                         self.witness_traces@[idx].push(to),
@@ -282,6 +313,7 @@ impl<'a, A> Product<'a, A> {
                 exists |k: int|
                     0 <= k < self.nodes@.len()
                         && (#[trigger] self.nodes@[k]).0 == to
+                        && self.witness_traces@[k].len() <= self.witness_traces@[expanded].len() + 1
                         && self.plan.bits_match_trace(
                             &self.nodes@[k].1,
                             self.witness_traces@[expanded].push(to),
@@ -372,7 +404,13 @@ impl<'a, A> Product<'a, A> {
             },
     {
         proof {
-            reveal(Product::inv);
+            self.lemma_inv_meta(graph@, initial@, eval_atom@);
+            match parent {
+                None => {}
+                Some(p) => {
+                    self.lemma_inv_node(graph@, initial@, eval_atom@, p as int);
+                }
+            }
         }
         let mut rev: Vec<u32> = Vec::new();
         rev.push(state);
@@ -404,10 +442,11 @@ impl<'a, A> Product<'a, A> {
                 Some(idx) => (idx as int) + 1,
             },
         {
-            proof {
-                reveal(Product::inv);
-            }
             let idx = cur.unwrap();
+            proof {
+                self.lemma_inv_meta(graph@, initial@, eval_atom@);
+                self.lemma_inv_node(graph@, initial@, eval_atom@, idx as int);
+            }
             let ghost prefix = self.witness_traces@[idx as int];
             let st = self.nodes[idx].0;
             let prev = self.parents[idx];
@@ -484,6 +523,8 @@ impl<'a, A> Product<'a, A> {
                     (p as int) < old(self).nodes@.len()
                         && trace_ghost@ == old(self).witness_traces@[p as int].push(state),
             },
+            forall |k: int| 0 <= k < old(self).nodes@.len() ==>
+                (#[trigger] old(self).witness_traces@[k]).len() <= trace_ghost@.len(),
         ensures
             final(self).plan == old(self).plan,
             final(self).limit == old(self).limit,
@@ -496,8 +537,12 @@ impl<'a, A> Product<'a, A> {
                 #[trigger] final(self).parents@[k] == old(self).parents@[k],
             forall |k: int| 0 <= k < old(self).nodes@.len() ==>
                 #[trigger] final(self).witness_traces@[k] == old(self).witness_traces@[k],
+            forall |k: int| old(self).nodes@.len() <= k < final(self).nodes@.len() ==>
+                #[trigger] final(self).witness_traces@[k] == trace_ghost@,
             match res {
                 Ok(Some(failure)) => {
+                    &&& final(self).nodes@ == old(self).nodes@
+                    &&& final(self).witness_traces@ == old(self).witness_traces@
                     &&& (failure.root as int) < final(self).plan.roots@.len()
                     &&& failure.states@ == trace_ghost@
                     &&& valid_prefix(graph@, initial@, failure.states@)
@@ -513,6 +558,7 @@ impl<'a, A> Product<'a, A> {
                     exists |k: int|
                         0 <= k < final(self).nodes@.len()
                             && (#[trigger] final(self).nodes@[k]).0 == state
+                            && final(self).witness_traces@[k].len() <= trace_ghost@.len()
                             && final(self).plan.bits_match_trace(
                                 &final(self).nodes@[k].1,
                                 trace_ghost@,
@@ -520,7 +566,11 @@ impl<'a, A> Product<'a, A> {
                                 trace_ghost@.len() - 1,
                             )
                 }
-                Err(_) => true,
+                Err(ProductError::ProductLimitExceeded(lim)) => {
+                    &&& lim == old(self).limit
+                    &&& old(self).nodes@.len() >= old(self).limit
+                }
+                Err(_) => false,
             },
     {
         proof {
@@ -611,6 +661,7 @@ impl<'a, A> Product<'a, A> {
                 implies exists |k: int|
                     0 <= k < self.nodes@.len()
                         && (#[trigger] self.nodes@[k]).0 == to
+                        && self.witness_traces@[k].len() <= self.witness_traces@[idx].len() + 1
                         && self.plan.bits_match_trace(
                             &self.nodes@[k].1,
                             self.witness_traces@[idx].push(to),
@@ -624,6 +675,7 @@ impl<'a, A> Product<'a, A> {
                     let k = choose |k: int|
                         0 <= k < old_len
                             && (#[trigger] old(self).nodes@[k]).0 == to
+                            && old(self).witness_traces@[k].len() <= old(self).witness_traces@[idx].len() + 1
                             && self.plan.bits_match_trace(
                                 &old(self).nodes@[k].1,
                                 old(self).witness_traces@[idx].push(to),
@@ -631,6 +683,7 @@ impl<'a, A> Product<'a, A> {
                                 old(self).witness_traces@[idx].len() as int,
                             );
                     assert(self.nodes@[k] == old(self).nodes@[k]);
+                    assert(self.witness_traces@[k] == old(self).witness_traces@[k]);
                 }
             }
             assert(self.nodes@[old_len].0 == state && self.nodes@[old_len].1.words@ == bits_words);
@@ -1117,6 +1170,7 @@ proof fn lemma_complete_search_implies_safety<A>(
 
 pub open spec fn initial_state_discovered<A>(
     nodes: Seq<(u32, MonitorBits)>,
+    witness_traces: Seq<Seq<u32>>,
     plan: &MonitorPlan<A>,
     eval_atom: spec_fn(A, u32) -> bool,
     s: u32,
@@ -1124,7 +1178,743 @@ pub open spec fn initial_state_discovered<A>(
     exists |idx: int|
         0 <= idx < nodes.len()
             && (#[trigger] nodes[idx]).0 == s
+            && witness_traces[idx].len() <= 1
             && plan.bits_match_trace(&nodes[idx].1, seq![s], eval_atom, 0)
+}
+
+/// Bounded-depth completeness for FIFO BFS: if all initial states are
+/// discovered at depth 1 and all nodes `< head` are closed, then every valid
+/// prefix of length `<= witness_traces[head].len()` has a matching discovered
+/// node at depth `<= trace.len()`.
+proof fn lemma_bounded_trace_has_product_node<A>(
+    product: &Product<'_, A>,
+    graph: &Graph,
+    initial: Seq<u32>,
+    eval_atom: spec_fn(A, u32) -> bool,
+    head: int,
+    trace: Seq<u32>,
+)
+    requires
+        product.inv(graph, initial, eval_atom),
+        product.closed_up_to(head, graph, eval_atom),
+        0 <= head < product.nodes@.len(),
+        forall |k: int| 0 <= k < initial.len() ==>
+            initial_state_discovered(
+                product.nodes@,
+                product.witness_traces@,
+                product.plan,
+                eval_atom,
+                #[trigger] initial[k],
+            ),
+        valid_prefix(graph, initial, trace),
+        trace.len() <= product.witness_traces@[head].len(),
+    ensures
+        exists |k: int|
+            0 <= k < product.nodes@.len()
+                && (#[trigger] product.nodes@[k]).0 == trace[trace.len() - 1]
+                && product.witness_traces@[k].len() <= trace.len()
+                && product.plan.bits_match_trace(
+                    &product.nodes@[k].1,
+                    trace,
+                    eval_atom,
+                    trace.len() - 1,
+                ),
+    decreases trace.len(),
+{
+    product.lemma_inv_meta(graph, initial, eval_atom);
+    if trace.len() == 1 {
+        assert(trace =~= seq![trace[0]]);
+        assert(initial.contains(trace[0]));
+        let ik = choose |ik: int| 0 <= ik < initial.len() && initial[ik] == trace[0];
+        assert(initial_state_discovered(
+            product.nodes@,
+            product.witness_traces@,
+            product.plan,
+            eval_atom,
+            initial[ik],
+        ));
+        let k = choose |k: int|
+            0 <= k < product.nodes@.len()
+                && (#[trigger] product.nodes@[k]).0 == trace[0]
+                && product.witness_traces@[k].len() <= 1
+                && product.plan.bits_match_trace(&product.nodes@[k].1, seq![trace[0]], eval_atom, 0);
+        assert(product.nodes@[k].0 == trace[trace.len() - 1]);
+    } else {
+        let prefix = trace.take(trace.len() - 1);
+        let to = trace[trace.len() - 1];
+        assert(trace =~= prefix.push(to));
+        assert(prefix.len() >= 1);
+        assert(prefix[0] == trace[0]);
+        assert forall |i: int| 0 <= i < prefix.len() - 1
+            implies graph.is_edge(#[trigger] prefix[i], prefix[i + 1])
+        by {
+            assert(prefix[i] == trace[i] && prefix[i + 1] == trace[i + 1]);
+        }
+        assert(valid_prefix(graph, initial, prefix));
+        lemma_bounded_trace_has_product_node(product, graph, initial, eval_atom, head, prefix);
+        let k_prev = choose |k: int|
+            0 <= k < product.nodes@.len()
+                && (#[trigger] product.nodes@[k]).0 == prefix[prefix.len() - 1]
+                && product.witness_traces@[k].len() <= prefix.len()
+                && product.plan.bits_match_trace(
+                    &product.nodes@[k].1,
+                    prefix,
+                    eval_atom,
+                    prefix.len() - 1,
+                );
+        // Since `witness_traces[k_prev].len() <= prefix.len() < trace.len() <= witness_traces[head].len()`,
+        // monotonicity of BFS depth forces `k_prev < head`.
+        if k_prev >= head {
+            product.lemma_inv_depth_mono(graph, initial, eval_atom, head, k_prev);
+            assert(false);
+        }
+        assert(0 <= k_prev < head);
+        let from = prefix[prefix.len() - 1];
+        assert(trace[trace.len() - 2] == from);
+        assert(graph.is_edge(from, to));
+        product.lemma_closed_get(head, graph, eval_atom, k_prev, to);
+        let k_next = choose |k: int|
+            0 <= k < product.nodes@.len()
+                && (#[trigger] product.nodes@[k]).0 == to
+                && product.witness_traces@[k].len() <= product.witness_traces@[k_prev].len() + 1
+                && product.plan.bits_match_trace(
+                    &product.nodes@[k].1,
+                    product.witness_traces@[k_prev].push(to),
+                    eval_atom,
+                    product.witness_traces@[k_prev].len() as int,
+                );
+        product.lemma_inv_node(graph, initial, eval_atom, k_prev);
+        lemma_step_bits_agreement(
+            product.plan,
+            &product.nodes@[k_prev].1,
+            &product.nodes@[k_prev].1,
+            product.witness_traces@[k_prev],
+            prefix,
+            eval_atom,
+            to,
+        );
+        assert(product.plan.bits_match_trace(
+            &product.nodes@[k_next].1,
+            trace,
+            eval_atom,
+            trace.len() - 1,
+        ));
+        assert(product.witness_traces@[k_next].len() <= trace.len());
+    }
+}
+
+proof fn lemma_bounded_all_roots_hold<A>(
+    product: &Product<'_, A>,
+    graph: &Graph,
+    initial: Seq<u32>,
+    eval_atom: spec_fn(A, u32) -> bool,
+    head: int,
+    trace: Seq<u32>,
+)
+    requires
+        product.inv(graph, initial, eval_atom),
+        product.closed_up_to(head, graph, eval_atom),
+        0 <= head < product.nodes@.len(),
+        forall |k: int| 0 <= k < initial.len() ==>
+            initial_state_discovered(
+                product.nodes@,
+                product.witness_traces@,
+                product.plan,
+                eval_atom,
+                #[trigger] initial[k],
+            ),
+        valid_prefix(graph, initial, trace),
+        trace.len() <= product.witness_traces@[head].len(),
+    ensures
+        forall |r: int| 0 <= r < product.plan.roots@.len() ==>
+            satisfies_at(
+                product.plan.nodes@,
+                product.plan.root_nodes@[r].0 as int,
+                trace,
+                eval_atom,
+                trace.len() - 1,
+            ),
+{
+    lemma_bounded_trace_has_product_node(product, graph, initial, eval_atom, head, trace);
+    let k = choose |k: int|
+        0 <= k < product.nodes@.len()
+            && (#[trigger] product.nodes@[k]).0 == trace[trace.len() - 1]
+            && product.witness_traces@[k].len() <= trace.len()
+            && product.plan.bits_match_trace(
+                &product.nodes@[k].1,
+                trace,
+                eval_atom,
+                trace.len() - 1,
+            );
+    product.lemma_inv_meta(graph, initial, eval_atom);
+    product.lemma_inv_node(graph, initial, eval_atom, k);
+    assert forall |r: int| 0 <= r < product.plan.roots@.len() implies
+        satisfies_at(
+            product.plan.nodes@,
+            product.plan.root_nodes@[r].0 as int,
+            trace,
+            eval_atom,
+            trace.len() - 1,
+        )
+    by {
+        let root_node = product.plan.root_nodes@[r].0 as int;
+        let root_slot = product.plan.roots@[r];
+        assert(product.plan.slots@[root_node] == Some(root_slot));
+        assert(product.nodes@[k].1.bit_at(root_slot as int));
+    }
+}
+
+/// Witness predicate for `ProductError::AtomError(e)`: `atom(st, &a)` returned
+/// `Err(e)` for some valid graph state `st` and some `Node::Atom(a)` in `plan`.
+#[verifier::prophetic]
+pub open spec fn atom_error_witness<A, E, F: Fn(u32, &A) -> Result<bool, E>>(
+    graph: &Graph,
+    plan: &MonitorPlan<A>,
+    atom: &F,
+    e: E,
+) -> bool {
+    exists |st: u32, k: int, a: A|
+        (st as int) < graph.num_states
+            && 0 <= k < plan.nodes@.len()
+            && #[trigger] plan.nodes@[k] == Node::Atom(a)
+            && #[trigger] atom.ensures((st, &a), Err(e))
+}
+
+/// Execute one successor step `(from -> to)` from product node `head`.
+fn expand_step<'a, A, E, F: Fn(u32, &A) -> Result<bool, E>>(
+    product: &mut Product<'a, A>,
+    head: usize,
+    from: u32,
+    bits: &MonitorBits,
+    to: u32,
+    graph: &Graph,
+    initial: &[u32],
+    plan: &'a MonitorPlan<A>,
+    atom: &F,
+    eval_atom: Ghost<spec_fn(A, u32) -> bool>,
+) -> (res: Result<Option<Failure>, ProductError<E>>)
+    requires
+        (head as int) < old(product).nodes@.len(),
+        graph.wf(),
+        plan.wf(),
+        old(product).plan == plan,
+        old(product).inv(graph, initial@, eval_atom@),
+        old(product).closed_up_to(head as int, graph, eval_atom@),
+        from == old(product).nodes@[head as int].0,
+        bits.words@ == old(product).nodes@[head as int].1.words@,
+        graph.is_edge(from, to),
+        forall |k: int| 0 <= k < initial@.len() ==> (initial@[k] as int) < graph.num_states,
+        forall |k: int| 0 <= k < initial@.len() ==>
+            initial_state_discovered(
+                old(product).nodes@,
+                old(product).witness_traces@,
+                plan,
+                eval_atom@,
+                #[trigger] initial@[k],
+            ),
+        forall |k: int| 0 <= k < old(product).nodes@.len() ==>
+            (#[trigger] old(product).witness_traces@[k]).len()
+                <= old(product).witness_traces@[head as int].len() + 1,
+        forall |st: u32, a: &A| atom.requires((st, a)),
+        forall |st: u32, a: &A, r: Result<bool, E>|
+            atom.ensures((st, a), r) ==> match r {
+                Ok(v) => v == (eval_atom@)(*a, st),
+                Err(_) => true,
+            },
+    ensures
+        final(product).plan == plan,
+        final(product).limit == old(product).limit,
+        final(product).inv(graph, initial@, eval_atom@),
+        final(product).closed_up_to(head as int, graph, eval_atom@),
+        final(product).nodes@.len() >= old(product).nodes@.len(),
+        forall |k: int| 0 <= k < old(product).nodes@.len() ==>
+            #[trigger] final(product).nodes@[k] == old(product).nodes@[k],
+        forall |k: int| 0 <= k < old(product).nodes@.len() ==>
+            #[trigger] final(product).witness_traces@[k] == old(product).witness_traces@[k],
+        forall |k: int| 0 <= k < final(product).nodes@.len() ==>
+            (#[trigger] final(product).witness_traces@[k]).len()
+                <= old(product).witness_traces@[head as int].len() + 1,
+        match res {
+            Ok(None) => {
+                exists |k: int|
+                    0 <= k < final(product).nodes@.len()
+                        && (#[trigger] final(product).nodes@[k]).0 == to
+                        && final(product).witness_traces@[k].len()
+                            <= old(product).witness_traces@[head as int].len() + 1
+                        && plan.bits_match_trace(
+                            &final(product).nodes@[k].1,
+                            old(product).witness_traces@[head as int].push(to),
+                            eval_atom@,
+                            old(product).witness_traces@[head as int].len() as int,
+                        )
+            }
+            Ok(Some(failure)) => {
+                &&& (failure.root as int) < plan.roots@.len()
+                &&& valid_prefix(graph, initial@, failure.states@)
+                &&& !satisfies_at(
+                    plan.nodes@,
+                    plan.root_nodes@[failure.root as int].0 as int,
+                    failure.states@,
+                    eval_atom@,
+                    failure.states@.len() - 1,
+                )
+                &&& forall |shorter: Seq<u32>, r: int|
+                    valid_prefix(graph, initial@, shorter)
+                        && shorter.len() < failure.states@.len()
+                        && 0 <= r < plan.roots@.len()
+                    ==> satisfies_at(
+                        plan.nodes@,
+                        plan.root_nodes@[r].0 as int,
+                        shorter,
+                        eval_atom@,
+                        shorter.len() - 1,
+                    )
+            }
+            Err(ProductError::AtomError(e)) => atom_error_witness(graph, plan, atom, e),
+            Err(ProductError::ProductLimitExceeded(lim)) => lim == old(product).limit,
+            Err(ProductError::InitialOutOfBounds(_)) => false,
+        },
+{
+    let ghost from_tr = product.witness_traces@[head as int];
+    let step = if from == to { UserStep::Stutter } else { UserStep::Change };
+    let ghost next_tr = from_tr.push(to);
+    proof {
+        product.lemma_inv_meta(graph, initial@, eval_atom@);
+        product.lemma_inv_node(graph, initial@, eval_atom@, head as int);
+        assert((to as int) < graph.num_states);
+        assert forall |idx: int| 0 <= idx < next_tr.len() - 1
+            implies graph.is_edge(#[trigger] next_tr[idx], next_tr[idx + 1])
+        by {
+            if idx < from_tr.len() - 1 {
+                assert(next_tr[idx] == from_tr[idx]);
+                assert(next_tr[idx + 1] == from_tr[idx + 1]);
+            } else {
+                assert(next_tr[idx] == from && next_tr[idx + 1] == to);
+            }
+        }
+        assert(valid_prefix(graph, initial@, next_tr));
+        lemma_bits_match_trace_congr(
+            plan,
+            &product.nodes@[head as int].1,
+            bits,
+            from_tr,
+            eval_atom@,
+            from_tr.len() - 1,
+        );
+        lemma_bits_match_trace_push(
+            plan,
+            bits,
+            from_tr,
+            to,
+            eval_atom@,
+            from_tr.len() - 1,
+        );
+    }
+    let eval_to = |a: &A| -> (r: Result<bool, E>)
+        ensures
+            r is Ok ==> r->Ok_0 == (eval_atom@)(*a, to),
+            r is Err ==> atom.ensures((to, a), r),
+    {
+        atom(to, a)
+    };
+    let next_bits = match plan.advance::<u32, E, _>(
+        bits,
+        step,
+        &eval_to,
+        Ghost(next_tr),
+        eval_atom,
+        Ghost(from_tr.len() - 1),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            proof {
+                let k = choose |k: int|
+                    0 <= k < plan.nodes@.len()
+                        && match #[trigger] plan.nodes@[k] {
+                            Node::Atom(a) => eval_to.ensures((&a,), Err(e)),
+                            _ => false,
+                        };
+                assert((to as int) < graph.num_states);
+                match plan.nodes@[k] {
+                    Node::Atom(a) => {
+                        assert(plan.nodes@[k] == Node::Atom(a));
+                        assert(atom.ensures((to, &a), Err(e)));
+                        assert(atom_error_witness(graph, plan, atom, e));
+                    }
+                    _ => {}
+                }
+            }
+            return Err(ProductError::AtomError(e));
+        }
+    };
+    let ghost prev_nodes = product.nodes@;
+    let ghost prev_traces = product.witness_traces@;
+    match product.discover::<E>(
+        to,
+        next_bits,
+        Some(head),
+        Ghost(graph),
+        Ghost(initial@),
+        eval_atom,
+        Ghost(next_tr),
+        Ghost(head as int),
+    )? {
+        Some(failure) => {
+            proof {
+                assert forall |shorter: Seq<u32>, r: int|
+                    valid_prefix(graph, initial@, shorter)
+                        && shorter.len() < failure.states@.len()
+                        && 0 <= r < plan.roots@.len()
+                    implies satisfies_at(
+                        plan.nodes@,
+                        plan.root_nodes@[r].0 as int,
+                        shorter,
+                        eval_atom@,
+                        shorter.len() - 1,
+                    )
+                by {
+                    assert(shorter.len() <= from_tr.len());
+                    lemma_bounded_all_roots_hold(
+                        product,
+                        graph,
+                        initial@,
+                        eval_atom@,
+                        head as int,
+                        shorter,
+                    );
+                }
+            }
+            return Ok(Some(failure));
+        }
+        None => {
+            proof {
+                assert forall |k: int| 0 <= k < product.nodes@.len() implies
+                    (#[trigger] product.witness_traces@[k]).len() <= from_tr.len() + 1
+                by {
+                    if k < prev_nodes.len() {
+                        assert(product.witness_traces@[k] == prev_traces[k]);
+                    } else {
+                        assert(product.witness_traces@[k] == next_tr);
+                    }
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Expand a single product frontier node at index `head` in state-ID order
+/// (`others[..at]`, then stutter `from`, then `others[at..]`), mirroring
+/// the inner loop of `check` in `crates/spock_engine/src/past/product.rs`.
+fn expand_product_node<'a, A, E, F: Fn(u32, &A) -> Result<bool, E>>(
+    product: &mut Product<'a, A>,
+    head: usize,
+    graph: &Graph,
+    initial: &[u32],
+    plan: &'a MonitorPlan<A>,
+    atom: &F,
+    eval_atom: Ghost<spec_fn(A, u32) -> bool>,
+) -> (res: Result<Option<Failure>, ProductError<E>>)
+    requires
+        (head as int) < old(product).nodes@.len(),
+        graph.wf(),
+        plan.wf(),
+        old(product).plan == plan,
+        old(product).inv(graph, initial@, eval_atom@),
+        old(product).closed_up_to(head as int, graph, eval_atom@),
+        forall |k: int| 0 <= k < initial@.len() ==> (initial@[k] as int) < graph.num_states,
+        forall |k: int| 0 <= k < initial@.len() ==>
+            initial_state_discovered(
+                old(product).nodes@,
+                old(product).witness_traces@,
+                plan,
+                eval_atom@,
+                #[trigger] initial@[k],
+            ),
+        forall |k: int| 0 <= k < old(product).nodes@.len() ==>
+            (#[trigger] old(product).witness_traces@[k]).len()
+                <= old(product).witness_traces@[head as int].len() + 1,
+        forall |st: u32, a: &A| atom.requires((st, a)),
+        forall |st: u32, a: &A, r: Result<bool, E>|
+            atom.ensures((st, a), r) ==> match r {
+                Ok(v) => v == (eval_atom@)(*a, st),
+                Err(_) => true,
+            },
+    ensures
+        final(product).plan == plan,
+        final(product).limit == old(product).limit,
+        final(product).inv(graph, initial@, eval_atom@),
+        match res {
+            Ok(None) => {
+                &&& (head as int) < final(product).nodes@.len()
+                &&& final(product).closed_up_to(head as int + 1, graph, eval_atom@)
+                &&& forall |k: int| 0 <= k < initial@.len() ==>
+                    initial_state_discovered(
+                        final(product).nodes@,
+                        final(product).witness_traces@,
+                        plan,
+                        eval_atom@,
+                        #[trigger] initial@[k],
+                    )
+                &&& forall |k: int| 0 <= k < final(product).nodes@.len() ==>
+                    (#[trigger] final(product).witness_traces@[k]).len()
+                        <= old(product).witness_traces@[head as int].len() + 1
+                &&& final(product).witness_traces@[head as int]
+                    == old(product).witness_traces@[head as int]
+            }
+            Ok(Some(failure)) => {
+                &&& (failure.root as int) < plan.roots@.len()
+                &&& valid_prefix(graph, initial@, failure.states@)
+                &&& !satisfies_at(
+                    plan.nodes@,
+                    plan.root_nodes@[failure.root as int].0 as int,
+                    failure.states@,
+                    eval_atom@,
+                    failure.states@.len() - 1,
+                )
+                &&& forall |shorter: Seq<u32>, r: int|
+                    valid_prefix(graph, initial@, shorter)
+                        && shorter.len() < failure.states@.len()
+                        && 0 <= r < plan.roots@.len()
+                    ==> satisfies_at(
+                        plan.nodes@,
+                        plan.root_nodes@[r].0 as int,
+                        shorter,
+                        eval_atom@,
+                        shorter.len() - 1,
+                    )
+            }
+            Err(ProductError::AtomError(e)) => atom_error_witness(graph, plan, atom, e),
+            Err(ProductError::ProductLimitExceeded(lim)) => lim == old(product).limit,
+            Err(ProductError::InitialOutOfBounds(_)) => false,
+        },
+{
+    let from = product.nodes[head].0;
+    let bits = bits_clone(&product.nodes[head].1);
+    let ghost from_tr = product.witness_traces@[head as int];
+    proof {
+        product.lemma_inv_meta(graph, initial@, eval_atom@);
+        product.lemma_inv_node(graph, initial@, eval_atom@, head as int);
+    }
+
+    // Partition point `at`: first index in `graph.adj[from]` with `adj[at] >= from`
+    // (mirrors `others.partition_point(|to| to < from)` in `past/product.rs`).
+    let deg = graph.adj[from as usize].len();
+    let mut at: usize = 0;
+    while at < deg && graph.adj[from as usize][at] < from
+        invariant
+            at <= deg,
+            deg == graph.adj@[from as int]@.len(),
+            (from as int) < graph.num_states,
+            graph.wf(),
+        decreases deg - at,
+    {
+        at = at + 1;
+    }
+
+    // Visit `others[0..at]`, then stutter `from`, then `others[at..deg]`.
+    let mut step_idx: usize = 0;
+    let mut stutter_done: bool = false;
+    let mut edges_covered: usize = 0;
+    let mut done: bool = false;
+    while !done
+        invariant
+            head < product.nodes@.len(),
+            (from as int) < graph.num_states,
+            at <= deg,
+            deg == graph.adj@[from as int]@.len(),
+            edges_covered <= deg,
+            !done ==> step_idx <= deg,
+            !done ==> stutter_done == (step_idx > at),
+            !done ==> edges_covered as int == (if step_idx <= at { step_idx as int } else { step_idx as int - 1 }),
+            done ==> stutter_done && edges_covered == deg,
+            graph.wf(),
+            plan.wf(),
+            product.plan == plan,
+            product.limit == old(product).limit,
+            product.inv(graph, initial@, eval_atom@),
+            product.closed_up_to(head as int, graph, eval_atom@),
+            from == product.nodes@[head as int].0,
+            bits.words@ == product.nodes@[head as int].1.words@,
+            from_tr == product.witness_traces@[head as int],
+            forall |k: int| 0 <= k < initial@.len() ==> (initial@[k] as int) < graph.num_states,
+            forall |k: int| 0 <= k < product.nodes@.len() ==>
+                (#[trigger] product.witness_traces@[k]).len() <= from_tr.len() + 1,
+            stutter_done ==> exists |k: int|
+                0 <= k < product.nodes@.len()
+                    && (#[trigger] product.nodes@[k]).0 == from
+                    && product.witness_traces@[k].len() <= from_tr.len() + 1
+                    && plan.bits_match_trace(
+                        &product.nodes@[k].1,
+                        from_tr.push(from),
+                        eval_atom@,
+                        from_tr.len() as int,
+                    ),
+            forall |j: int| 0 <= j < edges_covered ==> {
+                let to = #[trigger] graph.adj@[from as int]@[j];
+                exists |k: int|
+                    0 <= k < product.nodes@.len()
+                        && (#[trigger] product.nodes@[k]).0 == to
+                        && product.witness_traces@[k].len() <= from_tr.len() + 1
+                        && plan.bits_match_trace(
+                            &product.nodes@[k].1,
+                            from_tr.push(to),
+                            eval_atom@,
+                            from_tr.len() as int,
+                        )
+            },
+            forall |k: int| 0 <= k < initial@.len() ==>
+                initial_state_discovered(
+                    product.nodes@,
+                    product.witness_traces@,
+                    plan,
+                    eval_atom@,
+                    #[trigger] initial@[k],
+                ),
+            forall |st: u32, a: &A| atom.requires((st, a)),
+            forall |st: u32, a: &A, r: Result<bool, E>|
+                atom.ensures((st, a), r) ==> match r {
+                    Ok(v) => v == (eval_atom@)(*a, st),
+                    Err(_) => true,
+                },
+        decreases if done { 0int } else { (deg - step_idx) as int + 1 },
+    {
+        let to: u32 = if step_idx < at {
+            graph.adj[from as usize][step_idx]
+        } else if step_idx == at {
+            from
+        } else {
+            graph.adj[from as usize][step_idx - 1]
+        };
+        proof {
+            if step_idx < at {
+                assert(graph.adj@[from as int]@[step_idx as int] == to);
+                assert(graph.adj@[from as int]@.contains(to));
+            } else if step_idx > at {
+                assert(graph.adj@[from as int]@[step_idx as int - 1] == to);
+                assert(graph.adj@[from as int]@.contains(to));
+            }
+            assert(graph.is_edge(from, to));
+        }
+        let ghost prev_nodes = product.nodes@;
+        let ghost prev_traces = product.witness_traces@;
+        match expand_step(
+            product,
+            head,
+            from,
+            &bits,
+            to,
+            graph,
+            initial,
+            plan,
+            atom,
+            eval_atom,
+        )? {
+            Some(failure) => return Ok(Some(failure)),
+            None => {}
+        }
+        proof {
+            product.lemma_inv_meta(graph, initial@, eval_atom@);
+            if stutter_done {
+                let k_st = choose |k: int|
+                    0 <= k < prev_nodes.len()
+                        && (#[trigger] prev_nodes[k]).0 == from
+                        && prev_traces[k].len() <= from_tr.len() + 1
+                        && plan.bits_match_trace(
+                            &prev_nodes[k].1,
+                            from_tr.push(from),
+                            eval_atom@,
+                            from_tr.len() as int,
+                        );
+                assert(product.nodes@[k_st] == prev_nodes[k_st]);
+                assert(product.witness_traces@[k_st] == prev_traces[k_st]);
+            }
+            let next_edge_count: int =
+                if step_idx == at { edges_covered as int } else { edges_covered as int + 1 };
+            assert forall |j: int| 0 <= j < next_edge_count implies {
+                let t = #[trigger] graph.adj@[from as int]@[j];
+                exists |k: int|
+                    0 <= k < product.nodes@.len()
+                        && (#[trigger] product.nodes@[k]).0 == t
+                        && product.witness_traces@[k].len() <= from_tr.len() + 1
+                        && plan.bits_match_trace(
+                            &product.nodes@[k].1,
+                            from_tr.push(t),
+                            eval_atom@,
+                            from_tr.len() as int,
+                        )
+            } by {
+                if j < edges_covered {
+                    let t = graph.adj@[from as int]@[j];
+                    let k = choose |k: int|
+                        0 <= k < prev_nodes.len()
+                            && (#[trigger] prev_nodes[k]).0 == t
+                            && prev_traces[k].len() <= from_tr.len() + 1
+                            && plan.bits_match_trace(
+                                &prev_nodes[k].1,
+                                from_tr.push(t),
+                                eval_atom@,
+                                from_tr.len() as int,
+                            );
+                    assert(product.nodes@[k] == prev_nodes[k]);
+                    assert(product.witness_traces@[k] == prev_traces[k]);
+                }
+            }
+            assert forall |k: int| 0 <= k < initial@.len() implies
+                initial_state_discovered(
+                    product.nodes@,
+                    product.witness_traces@,
+                    plan,
+                    eval_atom@,
+                    #[trigger] initial@[k],
+                )
+            by {
+                let s = initial@[k];
+                assert(initial_state_discovered(prev_nodes, prev_traces, plan, eval_atom@, s));
+                let idx = choose |idx: int|
+                    0 <= idx < prev_nodes.len()
+                        && (#[trigger] prev_nodes[idx]).0 == s
+                        && prev_traces[idx].len() <= 1
+                        && plan.bits_match_trace(&prev_nodes[idx].1, seq![s], eval_atom@, 0);
+                assert(product.nodes@[idx] == prev_nodes[idx]);
+                assert(product.witness_traces@[idx] == prev_traces[idx]);
+            }
+        }
+        if step_idx == at {
+            stutter_done = true;
+        } else {
+            edges_covered = edges_covered + 1;
+        }
+        if step_idx == deg {
+            done = true;
+        } else {
+            step_idx = step_idx + 1;
+        }
+    }
+
+    proof {
+        assert forall |to: u32| #[trigger] graph.is_edge(from, to) implies exists |k: int|
+            0 <= k < product.nodes@.len()
+                && (#[trigger] product.nodes@[k]).0 == to
+                && product.witness_traces@[k].len() <= from_tr.len() + 1
+                && plan.bits_match_trace(
+                    &product.nodes@[k].1,
+                    from_tr.push(to),
+                    eval_atom@,
+                    from_tr.len() as int,
+                )
+        by {
+            if from != to {
+                assert(graph.adj@[from as int]@.contains(to));
+                let j = choose |j: int|
+                    0 <= j < graph.adj@[from as int]@.len()
+                        && graph.adj@[from as int]@[j] == to;
+                assert(0 <= j < deg);
+            }
+        }
+        product.lemma_closed_advance(head as int, graph, eval_atom@);
+    }
+    Ok(None)
 }
 
 /// Check all designated `always(pure_past)` roots in a single product BFS
@@ -1149,8 +1939,10 @@ where
                 Err(_) => true,
             },
     ensures
+        (res is Err && res->Err_0 is InitialOutOfBounds) <==>
+            exists |k: int| 0 <= k < initial@.len() && (initial@[k] as int) >= graph.num_states,
         match res {
-            // Counterexample soundness: every returned Failure is a real violating prefix.
+            // Counterexample soundness + shortest-prefix minimality.
             Ok(Some(failure)) => {
                 &&& (failure.root as int) < plan.roots@.len()
                 &&& valid_prefix(graph, initial@, failure.states@)
@@ -1161,8 +1953,19 @@ where
                     eval_atom@,
                     failure.states@.len() - 1,
                 )
+                &&& forall |shorter: Seq<u32>, r: int|
+                    valid_prefix(graph, initial@, shorter)
+                        && shorter.len() < failure.states@.len()
+                        && 0 <= r < plan.roots@.len()
+                    ==> satisfies_at(
+                        plan.nodes@,
+                        plan.root_nodes@[r].0 as int,
+                        shorter,
+                        eval_atom@,
+                        shorter.len() - 1,
+                    )
             }
-            // Safety completeness: every valid finite prefix of ANY length satisfies all roots.
+            // Safety completeness (relative to the supplied `graph` and `initial`).
             Ok(None) => {
                 forall |trace: Seq<u32>, r: int|
                     valid_prefix(graph, initial@, trace)
@@ -1175,7 +1978,16 @@ where
                         trace.len() - 1,
                     )
             }
-            Err(_) => true,
+            Err(ProductError::InitialOutOfBounds(bad)) => {
+                &&& (bad as int) >= graph.num_states
+                &&& exists |k: int| 0 <= k < initial@.len() && initial@[k] == bad
+            }
+            Err(ProductError::AtomError(e)) => {
+                atom_error_witness(graph, plan, atom, e)
+            }
+            Err(ProductError::ProductLimitExceeded(lim)) => {
+                lim == limit
+            }
         },
 {
     // Validate initial states are inside `graph`.
@@ -1186,15 +1998,17 @@ where
             forall |k: int| 0 <= k < i ==> (initial@[k] as int) < graph.num_states,
         decreases initial@.len() - i,
     {
-        if (initial[i] as usize) >= graph.num_states {
-            return Err(ProductError::InitialOutOfBounds(initial[i]));
+        let st = initial[i];
+        if (st as usize) >= graph.num_states {
+            assert(initial@[i as int] == st);
+            return Err(ProductError::InitialOutOfBounds(st));
         }
         i = i + 1;
     }
 
     let mut product = Product::new(plan, limit, Ghost(graph), Ghost(initial@), eval_atom);
 
-    // Phase 1: discover all initial product states.
+    // Phase 1: discover all initial product states (depth 1).
     let mut init_idx: usize = 0;
     while init_idx < initial.len()
         invariant
@@ -1206,8 +2020,16 @@ where
             product.inv(graph, initial@, eval_atom@),
             product.closed_up_to(0, graph, eval_atom@),
             forall |k: int| 0 <= k < initial@.len() ==> (initial@[k] as int) < graph.num_states,
+            forall |k: int| 0 <= k < product.nodes@.len() ==>
+                (#[trigger] product.witness_traces@[k]).len() == 1,
             forall |k: int| 0 <= k < init_idx ==>
-                initial_state_discovered(product.nodes@, plan, eval_atom@, #[trigger] initial@[k]),
+                initial_state_discovered(
+                    product.nodes@,
+                    product.witness_traces@,
+                    plan,
+                    eval_atom@,
+                    #[trigger] initial@[k],
+                ),
             forall |st: u32, a: &A| atom.requires((st, a)),
             forall |st: u32, a: &A, r: Result<bool, E>|
                 atom.ensures((st, a), r) ==> match r {
@@ -1219,7 +2041,9 @@ where
         let state = initial[init_idx];
         let ghost tr = seq![state];
         let eval_init = |a: &A| -> (r: Result<bool, E>)
-            ensures r is Ok ==> r->Ok_0 == (eval_atom@)(*a, state)
+            ensures
+                r is Ok ==> r->Ok_0 == (eval_atom@)(*a, state),
+                r is Err ==> atom.ensures((state, a), r),
         {
             atom(state, a)
         };
@@ -1229,12 +2053,32 @@ where
             eval_atom,
         ) {
             Ok(b) => b,
-            Err(e) => return Err(ProductError::AtomError(e)),
+            Err(e) => {
+                proof {
+                    let k = choose |k: int|
+                        0 <= k < plan.nodes@.len()
+                            && match #[trigger] plan.nodes@[k] {
+                                Node::Atom(a) => eval_init.ensures((&a,), Err(e)),
+                                _ => false,
+                            };
+                    assert((state as int) < graph.num_states);
+                    match plan.nodes@[k] {
+                        Node::Atom(a) => {
+                            assert(plan.nodes@[k] == Node::Atom(a));
+                            assert(atom.ensures((state, &a), Err(e)));
+                            assert(atom_error_witness(graph, plan, atom, e));
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(ProductError::AtomError(e));
+            }
         };
         assert(initial@[init_idx as int] == state);
         assert(initial@.contains(state));
         assert(valid_prefix(graph, initial@, tr));
         let ghost prev_nodes = product.nodes@;
+        let ghost prev_traces = product.witness_traces@;
         match product.discover::<E>(
             state,
             bits,
@@ -1249,24 +2093,44 @@ where
             None => {}
         }
         proof {
+            product.lemma_inv_meta(graph, initial@, eval_atom@);
+            assert forall |k: int| 0 <= k < product.nodes@.len() implies
+                (#[trigger] product.witness_traces@[k]).len() == 1
+            by {
+                if k < prev_nodes.len() {
+                    assert(product.witness_traces@[k] == prev_traces[k]);
+                } else {
+                    assert(product.witness_traces@[k] == tr);
+                }
+            }
             assert forall |k: int| 0 <= k < init_idx + 1 implies
-                initial_state_discovered(product.nodes@, plan, eval_atom@, #[trigger] initial@[k])
+                initial_state_discovered(
+                    product.nodes@,
+                    product.witness_traces@,
+                    plan,
+                    eval_atom@,
+                    #[trigger] initial@[k],
+                )
             by {
                 if k < init_idx {
                     let s = initial@[k];
-                    assert(initial_state_discovered(prev_nodes, plan, eval_atom@, s));
+                    assert(initial_state_discovered(prev_nodes, prev_traces, plan, eval_atom@, s));
                     let idx = choose |idx: int|
                         0 <= idx < prev_nodes.len()
                             && (#[trigger] prev_nodes[idx]).0 == s
+                            && prev_traces[idx].len() <= 1
                             && plan.bits_match_trace(&prev_nodes[idx].1, seq![s], eval_atom@, 0);
                     assert(product.nodes@[idx] == prev_nodes[idx]);
+                    assert(product.witness_traces@[idx] == prev_traces[idx]);
                 }
             }
         }
         init_idx = init_idx + 1;
     }
 
-    // Phase 2: FIFO product BFS over `(from, bits)` with explicit stutter + graph edges.
+    // Phase 2: FIFO product BFS over `(from, bits)` with stutter inserted in
+    // state-ID order (`others[..at]`, then `from`, then `others[at..]`),
+    // matching `crates/spock_engine/src/past/product.rs`.
     let mut head: usize = 0;
     while head < product.nodes.len()
         invariant
@@ -1277,8 +2141,21 @@ where
             product.limit == limit,
             product.inv(graph, initial@, eval_atom@),
             product.closed_up_to(head as int, graph, eval_atom@),
+            forall |k: int| 0 <= k < initial@.len() ==> (initial@[k] as int) < graph.num_states,
             forall |k: int| 0 <= k < initial@.len() ==>
-                initial_state_discovered(product.nodes@, plan, eval_atom@, #[trigger] initial@[k]),
+                initial_state_discovered(
+                    product.nodes@,
+                    product.witness_traces@,
+                    plan,
+                    eval_atom@,
+                    #[trigger] initial@[k],
+                ),
+            // Every discovered node has depth at most `witness_traces[head].len() + 1`
+            // (or `1` when `head == product.nodes@.len()`).
+            head < product.nodes@.len() ==>
+                forall |k: int| 0 <= k < product.nodes@.len() ==>
+                    (#[trigger] product.witness_traces@[k]).len()
+                        <= product.witness_traces@[head as int].len() + 1,
             forall |st: u32, a: &A| atom.requires((st, a)),
             forall |st: u32, a: &A, r: Result<bool, E>|
                 atom.ensures((st, a), r) ==> match r {
@@ -1287,281 +2164,30 @@ where
                 },
         decreases limit - head,
     {
-        let from = product.nodes[head].0;
-        let bits = bits_clone(&product.nodes[head].1);
-        let ghost from_tr = product.witness_traces@[head as int];
-        proof {
-            product.lemma_inv_meta(graph, initial@, eval_atom@);
-            product.lemma_inv_node(graph, initial@, eval_atom@, head as int);
-        }
-
-        // 1. Stutter self-loop `(from, from)` with `UserStep::Stutter`.
-        let stutter_tr: Ghost<Seq<u32>> = Ghost(from_tr.push(from));
-        proof {
-            assert(graph.is_edge(from, from));
-            assert(stutter_tr@.len() == from_tr.len() + 1);
-            assert forall |idx: int| 0 <= idx < stutter_tr@.len() - 1
-                implies graph.is_edge(#[trigger] stutter_tr@[idx], stutter_tr@[idx + 1])
-            by {
-                if idx < from_tr.len() - 1 {
-                    assert(stutter_tr@[idx] == from_tr[idx]);
-                    assert(stutter_tr@[idx + 1] == from_tr[idx + 1]);
-                } else {
-                    assert(stutter_tr@[idx] == from && stutter_tr@[idx + 1] == from);
-                }
-            }
-            assert(valid_prefix(graph, initial@, stutter_tr@));
-            lemma_bits_match_trace_congr(
-                plan,
-                &product.nodes@[head as int].1,
-                &bits,
-                from_tr,
-                eval_atom@,
-                from_tr.len() - 1,
-            );
-            lemma_bits_match_trace_push(
-                plan,
-                &bits,
-                from_tr,
-                from,
-                eval_atom@,
-                from_tr.len() - 1,
-            );
-        }
-        let eval_stutter = |a: &A| -> (r: Result<bool, E>)
-            ensures r is Ok ==> r->Ok_0 == (eval_atom@)(*a, from)
-        {
-            atom(from, a)
-        };
-        let stutter_bits = match plan.advance::<u32, E, _>(
-            &bits,
-            UserStep::Stutter,
-            &eval_stutter,
-            Ghost(stutter_tr@),
+        match expand_product_node(
+            &mut product,
+            head,
+            graph,
+            initial,
+            plan,
+            atom,
             eval_atom,
-            Ghost(from_tr.len() - 1),
-        ) {
-            Ok(b) => b,
-            Err(e) => return Err(ProductError::AtomError(e)),
-        };
-        let ghost prev_nodes = product.nodes@;
-        match product.discover::<E>(
-            from,
-            stutter_bits,
-            Some(head),
-            Ghost(graph),
-            Ghost(initial@),
-            eval_atom,
-            stutter_tr,
-            Ghost(head as int),
         )? {
             Some(failure) => return Ok(Some(failure)),
             None => {}
         }
-        proof {
-            assert forall |k: int| 0 <= k < initial@.len() implies
-                initial_state_discovered(product.nodes@, plan, eval_atom@, #[trigger] initial@[k])
-            by {
-                let s = initial@[k];
-                assert(initial_state_discovered(prev_nodes, plan, eval_atom@, s));
-                let idx = choose |idx: int|
-                    0 <= idx < prev_nodes.len()
-                        && (#[trigger] prev_nodes[idx]).0 == s
-                        && plan.bits_match_trace(&prev_nodes[idx].1, seq![s], eval_atom@, 0);
-                assert(product.nodes@[idx] == prev_nodes[idx]);
-            }
-        }
-
-        // 2. Graph successors `to` in `graph.adj[from]`.
-        let mut e_idx: usize = 0;
-        let deg = graph.adj[from as usize].len();
-        while e_idx < deg
-            invariant
-                head < product.nodes@.len(),
-                (from as int) < graph.num_states,
-                e_idx <= deg,
-                deg == graph.adj@[from as int]@.len(),
-                graph.wf(),
-                plan.wf(),
-                product.plan == plan,
-                product.limit == limit,
-                product.inv(graph, initial@, eval_atom@),
-                product.closed_up_to(head as int, graph, eval_atom@),
-                from == product.nodes@[head as int].0,
-                bits.words@ == product.nodes@[head as int].1.words@,
-                from_tr == product.witness_traces@[head as int],
-                // Stutter edge `(from, from)` is already covered
-                exists |k: int|
-                    0 <= k < product.nodes@.len()
-                        && (#[trigger] product.nodes@[k]).0 == from
-                        && plan.bits_match_trace(
-                            &product.nodes@[k].1,
-                            from_tr.push(from),
-                            eval_atom@,
-                            from_tr.len() as int,
-                        ),
-                // Edges `0..e_idx` are already covered
-                forall |j: int| 0 <= j < e_idx ==> {
-                    let to = #[trigger] graph.adj@[from as int]@[j];
-                    exists |k: int|
-                        0 <= k < product.nodes@.len()
-                            && (#[trigger] product.nodes@[k]).0 == to
-                            && plan.bits_match_trace(
-                                &product.nodes@[k].1,
-                                from_tr.push(to),
-                                eval_atom@,
-                                from_tr.len() as int,
-                            )
-                },
-                forall |k: int| 0 <= k < initial@.len() ==>
-                    initial_state_discovered(product.nodes@, plan, eval_atom@, #[trigger] initial@[k]),
-                forall |st: u32, a: &A| atom.requires((st, a)),
-                forall |st: u32, a: &A, r: Result<bool, E>|
-                    atom.ensures((st, a), r) ==> match r {
-                        Ok(v) => v == (eval_atom@)(*a, st),
-                        Err(_) => true,
-                    },
-            decreases deg - e_idx,
-        {
-            let to = graph.adj[from as usize][e_idx];
-            let step = if from == to { UserStep::Stutter } else { UserStep::Change };
-            let ghost next_tr = from_tr.push(to);
-            proof {
-                product.lemma_inv_meta(graph, initial@, eval_atom@);
-                product.lemma_inv_node(graph, initial@, eval_atom@, head as int);
-                assert(graph.adj@[from as int]@.contains(to));
-                assert(graph.is_edge(from, to));
-                assert forall |idx: int| 0 <= idx < next_tr.len() - 1
-                    implies graph.is_edge(#[trigger] next_tr[idx], next_tr[idx + 1])
-                by {
-                    if idx < from_tr.len() - 1 {
-                        assert(next_tr[idx] == from_tr[idx]);
-                        assert(next_tr[idx + 1] == from_tr[idx + 1]);
-                    } else {
-                        assert(next_tr[idx] == from && next_tr[idx + 1] == to);
-                    }
-                }
-                assert(valid_prefix(graph, initial@, next_tr));
-                lemma_bits_match_trace_congr(
-                    plan,
-                    &product.nodes@[head as int].1,
-                    &bits,
-                    from_tr,
-                    eval_atom@,
-                    from_tr.len() - 1,
-                );
-                lemma_bits_match_trace_push(
-                    plan,
-                    &bits,
-                    from_tr,
-                    to,
-                    eval_atom@,
-                    from_tr.len() - 1,
-                );
-            }
-            let eval_to = |a: &A| -> (r: Result<bool, E>)
-                ensures r is Ok ==> r->Ok_0 == (eval_atom@)(*a, to)
-            {
-                atom(to, a)
-            };
-            let next_bits = match plan.advance::<u32, E, _>(
-                &bits,
-                step,
-                &eval_to,
-                Ghost(next_tr),
-                eval_atom,
-                Ghost(from_tr.len() - 1),
-            ) {
-                Ok(b) => b,
-                Err(e) => return Err(ProductError::AtomError(e)),
-            };
-            let ghost prev_nodes = product.nodes@;
-            match product.discover::<E>(
-                to,
-                next_bits,
-                Some(head),
-                Ghost(graph),
-                Ghost(initial@),
-                eval_atom,
-                Ghost(next_tr),
-                Ghost(head as int),
-            )? {
-                Some(failure) => return Ok(Some(failure)),
-                None => {}
-            }
-            proof {
-                let k_st = choose |k: int|
-                    0 <= k < prev_nodes.len()
-                        && (#[trigger] prev_nodes[k]).0 == from
-                        && plan.bits_match_trace(
-                            &prev_nodes[k].1,
-                            from_tr.push(from),
-                            eval_atom@,
-                            from_tr.len() as int,
-                        );
-                assert(product.nodes@[k_st] == prev_nodes[k_st]);
-                assert forall |j: int| 0 <= j < e_idx + 1 implies {
-                    let t = #[trigger] graph.adj@[from as int]@[j];
-                    exists |k: int|
-                        0 <= k < product.nodes@.len()
-                            && (#[trigger] product.nodes@[k]).0 == t
-                            && plan.bits_match_trace(
-                                &product.nodes@[k].1,
-                                from_tr.push(t),
-                                eval_atom@,
-                                from_tr.len() as int,
-                            )
-                } by {
-                    if j < e_idx {
-                        let t = graph.adj@[from as int]@[j];
-                        let k = choose |k: int|
-                            0 <= k < prev_nodes.len()
-                                && (#[trigger] prev_nodes[k]).0 == t
-                                && plan.bits_match_trace(
-                                    &prev_nodes[k].1,
-                                    from_tr.push(t),
-                                    eval_atom@,
-                                    from_tr.len() as int,
-                                );
-                        assert(product.nodes@[k] == prev_nodes[k]);
-                    }
-                }
-                assert forall |k: int| 0 <= k < initial@.len() implies
-                    initial_state_discovered(product.nodes@, plan, eval_atom@, #[trigger] initial@[k])
-                by {
-                    let s = initial@[k];
-                    assert(initial_state_discovered(prev_nodes, plan, eval_atom@, s));
-                    let idx = choose |idx: int|
-                        0 <= idx < prev_nodes.len()
-                            && (#[trigger] prev_nodes[idx]).0 == s
-                            && plan.bits_match_trace(&prev_nodes[idx].1, seq![s], eval_atom@, 0);
-                    assert(product.nodes@[idx] == prev_nodes[idx]);
-                }
-            }
-            e_idx = e_idx + 1;
-        }
 
         proof {
-            // Now `head` is closed under every `to` with `graph.is_edge(from, to)`.
-            assert forall |to: u32| #[trigger] graph.is_edge(from, to) implies exists |k: int|
-                0 <= k < product.nodes@.len()
-                    && (#[trigger] product.nodes@[k]).0 == to
-                    && plan.bits_match_trace(
-                        &product.nodes@[k].1,
-                        from_tr.push(to),
-                        eval_atom@,
-                        from_tr.len() as int,
-                    )
-            by {
-                if from != to {
-                    assert(graph.adj@[from as int]@.contains(to));
-                    let j = choose |j: int|
-                        0 <= j < graph.adj@[from as int]@.len()
-                            && graph.adj@[from as int]@[j] == to;
-                    assert(0 <= j < deg);
-                }
+            product.lemma_inv_meta(graph, initial@, eval_atom@);
+            if head + 1 < product.nodes@.len() {
+                product.lemma_inv_depth_mono(
+                    graph,
+                    initial@,
+                    eval_atom@,
+                    head as int,
+                    head as int + 1,
+                );
             }
-            product.lemma_closed_advance(head as int, graph, eval_atom@);
         }
 
         head = head + 1;
