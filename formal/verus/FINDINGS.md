@@ -106,20 +106,23 @@ Severity scale:
 
 ## `crates/spock_engine/src/live.rs` (`formal/verus/live_graph.rs`)
 
-### 11. `Graph::new` does not validate endpoint bounds or pre-dedup non-self edge count against `u32::MAX` (Latent / Contract Risk)
-- **Location**: `crates/spock_engine/src/live.rs:64-101`, `crates/spock_engine/src/live.rs:117-136`
+### 11. `Graph::new` and `Graph::reverse` assume non-self endpoint bounds, pre-dedup non-self edge count `<= u32::MAX`, and `states <= u32::MAX` (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/live.rs:74-109` (`Graph::new`), `crates/spock_engine/src/live.rs:121-140` (`Graph::reverse`, specifically `for s in 0..n as u32` at line 132), guarded by caller `crates/spock_engine/src/search.rs:1653-1656`
 - **Observation**:
-  1. `Graph::new(states, steps)` indexes `start[from as usize + 1] += 1` directly for every non-self edge `(from, to)`, and does not check `to < states`. An out-of-range `from` panics immediately in `Graph::new`, while an out-of-range `to` can survive `Graph::new` and later panic in `Graph::reverse` when indexing `start[to as usize + 1]`.
-  2. `Graph::new` stores bucket counts and prefix sums in `Vec<u32>` (`start[from as usize + 1] += 1`, `start[s + 1] += start[s]`) **before** deduplication. Even if the final deduplicated CSR fits in `u32`, a duplicate-heavy `steps` slice with more than `u32::MAX` non-self entries overflows `u32` (panicking in debug builds or silently wrapping in release builds).
-- **Consequence**: Safe under current callers (`search.rs` interns state IDs `< states` and builds `steps` from bounded exploration), but any caller passing untrusted or duplicate-heavy edge lists relies on these unchecked preconditions.
-- **Surfaced by**: Proving `Graph::new` in `formal/verus/live_graph.rs` required `states < u32::MAX`, `forall |k| steps[k].0 < states && steps[k].1 < states`, and `count_non_self(steps@, steps@.len()) <= u32::MAX` as explicit preconditions.
+  1. `Graph::new(states, steps)` skips self-edges (`if s != t` at `live.rs:76` and `live.rs:86`), so out-of-range self-edges such as `Graph::new(1, &[(9, 9)])` are discarded without panicking. For non-self edges (`s != t`), `Graph::new` indexes `start[s as usize + 1] += 1` directly and never checks `t < states`. An out-of-range non-self `s` panics immediately in `Graph::new`, while an out-of-range non-self `t` survives `Graph::new` and later panics in `Graph::reverse` when indexing `start[t as usize + 1]`.
+  2. `Graph::new` stores bucket counts and prefix sums in `Vec<u32>` (`start[s as usize + 1] += 1`, `start[s + 1] += start[s]`) **before** deduplication. Even when the final deduplicated CSR fits in `u32`, a duplicate-heavy `steps` slice with more than `u32::MAX` non-self entries overflows `u32` (panicking in debug builds or silently wrapping in release builds).
+  3. `Graph::reverse` iterates `for s in 0..n as u32` (`live.rs:132`). On 64-bit targets, `n == u32::MAX` does not truncate (`0..u32::MAX` visits every state), whereas `n == 2^32` (`u32::MAX as usize + 1`) truncates `n as u32` to `0`, skipping the scatter loop entirely and leaving `succ` zero-filled (fabricating bogus edges such as `0 -> 0` for `1 -> 0`). Downstream CTL (`branch_ctl.rs`) separately requires the stricter `n < u32::MAX` so finite BFS ranks never collide with `NEVER = u32::MAX`.
+- **Consequence**: Safe under the production search pipeline because `crates/spock_engine/src/search.rs:1653-1656` guards `ids.len() >= u32::MAX as usize || self.steps.len() >= u32::MAX as usize` (preventing both the `2^32` truncation in `Graph::reverse` and CTL's `NEVER` collision) and interns all state IDs `< states`. Any direct caller passing untrusted, `>= 2^32`-state, or duplicate-heavy edge lists relies on these unchecked preconditions.
+- **Surfaced by**: Proving `Graph::new` and `Graph::reverse` in `formal/verus/live_graph.rs` required `states <= u32::MAX`, `states < usize::MAX`, `forall |k| steps[k].0 != steps[k].1 ==> steps[k].0 < states && steps[k].1 < states`, and `count_non_self(steps@, steps@.len()) <= u32::MAX`; bridging into `formal/verus/branch_ctl.rs` adds `states < u32::MAX`.
 
-### 12. `Graph::new` + `Graph::reverse` discharge `branch_ctl.rs`'s `Graph::wf()` and `is_reverse_of` boundary (Verified Invariant)
-- **Location**: `crates/spock_engine/src/live.rs:56-175`
-- **Verification**: `formal/verus/live_graph.rs` (64 verified, 0 errors) proves that:
-  - `Graph::new` produces a valid CSR (`start[0] == 0`, monotone `start`, `start[states] == succ.len()`) whose every row is strictly increasing (sorted, duplicate-free), irreflexive (`t != s`), and in-range (`t < states`), and whose edge relation equals the exact set of distinct non-self pairs in `steps`.
-  - `Graph::reverse` produces a valid CSR whose rows are strictly increasing and irreflexive without re-sorting, and satisfies `rev.has_edge(t, s) <==> self.has_edge(s, t)`.
-  - `Graph::steps` (`partition_point(|&to| to < s)`) inserts the stutter self-loop `s` in exact sorted order, yielding a strictly increasing sequence containing `self.row(s)` union `{s}` and matching `Graph::step` (`partition_point` index lookup).
+### 12. `Graph::new` + `Graph::reverse` discharge `branch_ctl.rs`'s `Graph::wf()` and `is_reverse_of` boundary inside Verus (Verified Invariant)
+- **Location**: `crates/spock_engine/src/live.rs:56-173`, `formal/verus/live_graph.rs`, `formal/verus/branch_ctl.rs` (`Graph::from_csr`, `build_ctl_graphs`)
+- **Verification**:
+  - `formal/verus/live_graph.rs` (`66 verified, 0 errors` standalone) proves that:
+    - `Graph::new` produces a valid CSR (`start[0] == 0`, monotone `start`, `start[states] == succ.len()`) whose every row is strictly increasing (sorted, duplicate-free), irreflexive (`t != s`), and in-range (`t < states`), and whose edge relation equals the exact set of distinct non-self pairs in `steps`.
+    - `Graph::reverse` (mirroring `for s in 0..n as u32`) produces a valid CSR whose rows are strictly increasing and irreflexive without re-sorting, and satisfies `rev.has_edge(t, s) <==> self.has_edge(s, t)`.
+    - `Graph::steps` (`partition_point(|&to| to < s)`) inserts the stutter self-loop `s` in exact sorted order, yielding a strictly increasing sequence containing `self.row(s)` union `{s}` and matching `Graph::step` (`partition_point` index lookup).
+  - `formal/verus/branch_ctl.rs` imports `live_graph.rs` (`134 verified, 0 errors` end-to-end) and verifies `Graph::from_csr` (projecting `live_graph::Graph::successors_vec(s)`, excluding stutter) and `build_ctl_graphs` (calling `live_graph::Graph::new`, `csr.reverse()`, and `Graph::from_csr` on both), discharging `fwd.wf()`, `rev.is_reverse_of(&fwd)`, and exact edge correspondence with `steps` inside Verus whenever `states < u32::MAX`.
 
 
 

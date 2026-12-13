@@ -154,13 +154,14 @@ impl Graph {
     }
 
     /// Well-formedness of CSR `Graph`:
-    /// - `start` has length `n + 1` with `n < u32::MAX`
+    /// - `start` has length `n + 1` with `n <= u32::MAX` (so `n as u32` in `reverse` does not truncate)
     /// - `start[0] == 0`, `start` is monotone, `start[n] == succ.len()`
     /// - every row is strictly increasing, in-range (`< n`), and irreflexive (`!= s`).
     pub open spec fn wf(&self) -> bool {
         let n = self.num_states();
         &&& self.start@.len() >= 1
-        &&& n < u32::MAX as int
+        &&& self.start@.len() <= usize::MAX
+        &&& n <= u32::MAX as int
         &&& self.start@[0] == 0
         &&& self.start@[n] as int == self.succ@.len()
         &&& forall |a: int, b: int| 0 <= a <= b <= n ==> self.start@[a] <= self.start@[b]
@@ -217,7 +218,7 @@ proof fn lemma_sum_count_src_eq_non_self(
     requires
         0 <= states,
         0 <= len <= steps.len(),
-        forall |k: int| 0 <= k < len ==> (steps[k].0 as int) < states,
+        forall |k: int| 0 <= k < len && steps[k].0 != steps[k].1 ==> (steps[k].0 as int) < states,
     ensures
         sum_count_src_prefix(steps, len, states) == count_non_self(steps, len),
     decreases len,
@@ -787,13 +788,13 @@ fn sort_and_dedup_buckets(
     mut succ: Vec<u32>,
 ) -> (g: Graph)
     requires
-        states < u32::MAX as usize,
-        forall |m: int| 0 <= m < steps@.len() ==> {
+        states <= u32::MAX as usize,
+        states < usize::MAX,
+        forall |m: int| 0 <= m < steps@.len() && steps@[m].0 != steps@[m].1 ==> {
             &&& (steps@[m].0 as int) < states
             &&& (steps@[m].1 as int) < states
         },
         start@.len() == states + 1,
-        forall |u: int| 0 <= u <= states ==> start@[u] as nat == sum_count_src(steps@, u),
         forall |a: int, b: int| 0 <= a <= b <= states ==> start@[a] <= start@[b],
         succ@.len() == start@[states as int] as int,
         forall |u: int, p: int|
@@ -815,15 +816,15 @@ fn sort_and_dedup_buckets(
     let mut s3: usize = 0;
     while s3 < states
         invariant
-            states < u32::MAX as usize,
-            forall |m: int| 0 <= m < steps@.len() ==> {
+            states <= u32::MAX as usize,
+            states < usize::MAX,
+            forall |m: int| 0 <= m < steps@.len() && steps@[m].0 != steps@[m].1 ==> {
                 &&& (steps@[m].0 as int) < states
                 &&& (steps@[m].1 as int) < states
             },
             s3 <= states,
             start@.len() == states + 1,
             orig_start.len() == states + 1,
-            forall |u: int| 0 <= u <= states ==> orig_start[u] as nat == sum_count_src(steps@, u),
             forall |a: int, b: int| 0 <= a <= b <= states ==> orig_start[a] <= orig_start[b],
             total == orig_start[states as int] as usize,
             succ@.len() == total,
@@ -868,6 +869,10 @@ fn sort_and_dedup_buckets(
                 assert(in_slice(pre_sort_succ, lo as int, hi as int, r[j]));
                 let p0 = choose |p: int| lo <= p < hi && pre_sort_succ[p] == r[j];
                 assert(step_in_prefix(steps@, steps@.len() as int, s3 as int, r[j] as int));
+                let m = choose |m: int|
+                    0 <= m < steps@.len() && steps@[m].0 as int == s3 as int
+                        && steps@[m].1 as int == r[j] as int && steps@[m].0 != steps@[m].1;
+                assert((steps@[m].1 as int) < states);
             }
             assert forall |t: int| 0 <= t < states implies (
                 (exists |j: int| 0 <= j < r.len() && r[j] as int == t)
@@ -951,9 +956,10 @@ impl Graph {
     /// and in-place compaction/deduplication.
     pub fn new(states: usize, steps: &Vec<(u32, u32)>) -> (g: Graph)
         requires
-            states < u32::MAX as usize,
+            states <= u32::MAX as usize,
+            states < usize::MAX,
             count_non_self(steps@, steps@.len() as int) <= u32::MAX as nat,
-            forall |k: int| 0 <= k < steps@.len() ==> {
+            forall |k: int| 0 <= k < steps@.len() && steps@[k].0 != steps@[k].1 ==> {
                 &&& (steps@[k].0 as int) < states
                 &&& (steps@[k].1 as int) < states
             },
@@ -968,7 +974,8 @@ impl Graph {
         let mut idx: usize = 0;
         while idx < states + 1
             invariant
-                states < u32::MAX as usize,
+                states <= u32::MAX as usize,
+                states < usize::MAX,
                 idx <= states + 1,
                 start@.len() == idx,
                 forall |u: int| 0 <= u < idx ==> start@[u] == 0u32,
@@ -981,9 +988,10 @@ impl Graph {
         let mut k: usize = 0;
         while k < steps.len()
             invariant
-                states < u32::MAX as usize,
+                states <= u32::MAX as usize,
+                states < usize::MAX,
                 count_non_self(steps@, steps@.len() as int) <= u32::MAX as nat,
-                forall |m: int| 0 <= m < steps@.len() ==> {
+                forall |m: int| 0 <= m < steps@.len() && steps@[m].0 != steps@[m].1 ==> {
                     &&& (steps@[m].0 as int) < states
                     &&& (steps@[m].1 as int) < states
                 },
@@ -1033,9 +1041,10 @@ impl Graph {
         let mut s: usize = 0;
         while s < states
             invariant
-                states < u32::MAX as usize,
+                states <= u32::MAX as usize,
+                states < usize::MAX,
                 count_non_self(steps@, steps@.len() as int) <= u32::MAX as nat,
-                forall |m: int| 0 <= m < steps@.len() ==> {
+                forall |m: int| 0 <= m < steps@.len() && steps@[m].0 != steps@[m].1 ==> {
                     &&& (steps@[m].0 as int) < states
                     &&& (steps@[m].1 as int) < states
                 },
@@ -1073,7 +1082,8 @@ impl Graph {
         let mut f_idx: usize = 0;
         while f_idx < states + 1
             invariant
-                states < u32::MAX as usize,
+                states <= u32::MAX as usize,
+                states < usize::MAX,
                 f_idx <= states + 1,
                 orig_start.len() == states + 1,
                 start@ == orig_start,
@@ -1109,8 +1119,9 @@ impl Graph {
         let mut k2: usize = 0;
         while k2 < steps.len()
             invariant
-                states < u32::MAX as usize,
-                forall |m: int| 0 <= m < steps@.len() ==> {
+                states <= u32::MAX as usize,
+                states < usize::MAX,
+                forall |m: int| 0 <= m < steps@.len() && steps@[m].0 != steps@[m].1 ==> {
                     &&& (steps@[m].0 as int) < states
                     &&& (steps@[m].1 as int) < states
                 },
@@ -1214,8 +1225,41 @@ impl Graph {
             self.wf(),
         ensures
             n as int == self.num_states(),
+            n < usize::MAX,
     {
         self.start.len() - 1
+    }
+
+    /// Mirror of `live::Graph::successors(s)`: returns the non-stuttering successor row of `s`.
+    pub fn successors_vec(&self, s: u32) -> (out: Vec<u32>)
+        requires
+            self.wf(),
+            (s as int) < self.num_states(),
+        ensures
+            out@ == self.row(s as int),
+    {
+        let lo = self.start[s as usize] as usize;
+        let hi = self.start[s as usize + 1] as usize;
+        let mut out: Vec<u32> = Vec::new();
+        let mut e: usize = lo;
+        while e < hi
+            invariant
+                self.wf(),
+                (s as int) < self.num_states(),
+                lo == self.start@[s as int] as usize,
+                hi == self.start@[(s as int) + 1] as usize,
+                lo <= e <= hi <= self.succ@.len(),
+                out@.len() == e - lo,
+                forall |j: int| 0 <= j < out@.len() ==> out@[j] == self.succ@[lo + j],
+            decreases hi - e,
+        {
+            out.push(self.succ[e]);
+            e = e + 1;
+        }
+        proof {
+            assert(out@ =~= self.row(s as int));
+        }
+        out
     }
 
     /// Mirror of `live::Graph::reverse`: counting-sort transpose preserving strict row ordering.
@@ -1230,7 +1274,9 @@ impl Graph {
         let mut idx: usize = 0;
         while idx < n + 1
             invariant
-                n < u32::MAX as usize,
+                n == self.num_states(),
+                n <= u32::MAX as usize,
+                n < usize::MAX,
                 idx <= n + 1,
                 start@.len() == idx,
                 forall |u: int| 0 <= u < idx ==> start@[u] == 0u32,
@@ -1317,7 +1363,9 @@ impl Graph {
         let mut f_idx: usize = 0;
         while f_idx < n + 1
             invariant
-                n < u32::MAX as usize,
+                n == self.num_states(),
+                n <= u32::MAX as usize,
+                n < usize::MAX,
                 f_idx <= n + 1,
                 rev_start.len() == n + 1,
                 start@ == rev_start,
@@ -1354,13 +1402,16 @@ impl Graph {
             }
         }
 
-        // Pass 3: scatter sources `0..n` in increasing order into each target's bucket.
-        let mut src: usize = 0;
-        while src < n
+        // Pass 3: scatter sources `0..n as u32` in increasing order into each target's bucket
+        // (mirrors `for s in 0..n as u32` in `crates/spock_engine/src/live.rs:132`).
+        let limit: u32 = n as u32;
+        let mut src: u32 = 0;
+        while src < limit
             invariant
                 self.wf(),
                 n == self.num_states(),
-                src <= n,
+                limit as usize == n,
+                src <= limit,
                 start@ == rev_start,
                 rev_start.len() == n + 1,
                 forall |u: int| 0 <= u <= n ==> rev_start[u] as nat == sum_count_val(self.succ@, u),
@@ -1375,18 +1426,19 @@ impl Graph {
                     &&& fill@[t] <= rev_start[t + 1]
                     &&& succ@.subrange(rev_start[t] as int, fill@[t] as int) == expected
                 },
-            decreases n - src,
+            decreases limit - src,
         {
-            let lo = self.start[src] as usize;
-            let hi = self.start[src + 1] as usize;
+            let lo = self.start[src as usize] as usize;
+            let hi = self.start[src as usize + 1] as usize;
             let mut e: usize = lo;
             while e < hi
                 invariant
                     self.wf(),
                     n == self.num_states(),
-                    src < n,
+                    limit as usize == n,
+                    src < limit,
                     lo == self.start@[src as int] as usize,
-                    hi == self.start@[(src + 1) as int] as usize,
+                    hi == self.start@[(src as int) + 1] as usize,
                     lo <= e <= hi <= total,
                     start@ == rev_start,
                     rev_start.len() == n + 1,
@@ -1398,7 +1450,7 @@ impl Graph {
                     forall |t: int| 0 <= t < n ==> {
                         let base = rev_sources(self, src as int, t);
                         let seen = exists |j: int| 0 <= j < e - lo && (#[trigger] self.succ@[lo + j]) as int == t;
-                        let expected = if seen { base.push(src as u32) } else { base };
+                        let expected = if seen { base.push(src) } else { base };
                         &&& (#[trigger] fill@[t]) as int == rev_start[t] as int + expected.len()
                         &&& fill@[t] <= rev_start[t + 1]
                         &&& succ@.subrange(rev_start[t] as int, fill@[t] as int) == expected
@@ -1419,8 +1471,8 @@ impl Graph {
                     }
                     // Prove `fill[t] < rev_start[t + 1] <= total`.
                     lemma_rev_sources_props(self, src as int, t as int);
-                    lemma_rev_sources_props(self, (src + 1) as int, t as int);
-                    lemma_count_in_sources_mono(self, (src + 1) as int, n as int, t as int);
+                    lemma_rev_sources_props(self, (src as int) + 1, t as int);
+                    lemma_count_in_sources_mono(self, (src as int) + 1, n as int, t as int);
                     lemma_count_val_eq_in_sources(self, n as int, t as int);
                     assert(self.has_edge(src as int, t as int)) by {
                         assert(r[e - lo] == t);
@@ -1429,13 +1481,13 @@ impl Graph {
                 let pos = fill[t as usize];
                 let ghost prev_succ = succ@;
                 let ghost prev_fill = fill@;
-                succ.set(pos as usize, src as u32);
+                succ.set(pos as usize, src);
                 fill.set(t as usize, pos + 1);
                 proof {
                     assert forall |tt: int| 0 <= tt < n implies {
                         let base = rev_sources(self, src as int, tt);
                         let seen = exists |j: int| 0 <= j < e + 1 - lo && (#[trigger] self.succ@[lo + j]) as int == tt;
-                        let expected = if seen { base.push(src as u32) } else { base };
+                        let expected = if seen { base.push(src) } else { base };
                         &&& (#[trigger] fill@[tt]) as int == rev_start[tt] as int + expected.len()
                         &&& fill@[tt] <= rev_start[tt + 1]
                         &&& succ@.subrange(rev_start[tt] as int, fill@[tt] as int) == expected
@@ -1444,7 +1496,7 @@ impl Graph {
                         if tt == t as int {
                             assert(self.succ@[lo + (e - lo)] as int == tt);
                             assert(succ@.subrange(rev_start[tt] as int, fill@[tt] as int)
-                                =~= prev_succ.subrange(rev_start[tt] as int, prev_fill[tt] as int).push(src as u32));
+                                =~= prev_succ.subrange(rev_start[tt] as int, prev_fill[tt] as int).push(src));
                         } else {
                             assert(succ@.subrange(rev_start[tt] as int, fill@[tt] as int)
                                 =~= prev_succ.subrange(rev_start[tt] as int, prev_fill[tt] as int));
@@ -1455,7 +1507,7 @@ impl Graph {
             }
             proof {
                 assert forall |t: int| 0 <= t < n implies {
-                    let expected = rev_sources(self, (src + 1) as int, t);
+                    let expected = rev_sources(self, (src as int) + 1, t);
                     &&& (#[trigger] fill@[t]) as int == rev_start[t] as int + expected.len()
                     &&& fill@[t] <= rev_start[t + 1]
                     &&& succ@.subrange(rev_start[t] as int, fill@[t] as int) == expected
