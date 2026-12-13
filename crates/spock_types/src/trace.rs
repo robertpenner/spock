@@ -1245,3 +1245,109 @@ fn parse_text_rational(e: &Expr) -> Option<spock_ir::Rational> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spock_ir::float::{FloatType, FloatVal};
+
+    fn load_float_program(ty_name: &str, init_lit: &str) -> Program {
+        let src = format!(
+            "struct State {{ x: {ty_name} }}\n\
+             impl State {{\n\
+                 action init() -> State {{ State {{ x: {init_lit} }} }}\n\
+                 action next(self) -> State {{ self }}\n\
+             }}\n\
+             model m {{ init = State::init; next = State::next; }}\n"
+        );
+        crate::load("float_trace_char.spock", &src, Some("m"))
+            .unwrap_or_else(|e| panic!("{}", e.render("float_trace_char.spock", &src)))
+    }
+
+    fn extract_x(event: &Event) -> FloatVal {
+        let value = match &event.state {
+            Seen::Is(Value::Struct(_, fields)) => &fields[0],
+            Seen::Fields(fields) => match &fields[0] {
+                Seen::Is(v) => v,
+                other => panic!("expected whole field 0, got {other:?}"),
+            },
+            other => panic!("expected struct or fields state, got {other:?}"),
+        };
+        let Value::Float(f) = *value else {
+            panic!("expected FloatVal, got {value:?}");
+        };
+        f
+    }
+
+    #[test]
+    fn characterization_seen_json_accepts_special_float_strings_but_rejects_signed_zero_strings() {
+        let program = load_float_program("f64", "0.0");
+
+        let nan_ev = trace_json_event(&program, "t.jsonl", r#"{"state":{"x":"NaN"}}"#, 1, true)
+            .expect("NaN string accepted");
+        assert_eq!(extract_x(&nan_ev), FloatVal::nan(FloatType::F64));
+
+        let inf_ev =
+            trace_json_event(&program, "t.jsonl", r#"{"state":{"x":"Infinity"}}"#, 1, true)
+                .expect("Infinity string accepted");
+        assert_eq!(extract_x(&inf_ev), FloatVal::inf(FloatType::F64));
+
+        let ninf_ev =
+            trace_json_event(&program, "t.jsonl", r#"{"state":{"x":"-Infinity"}}"#, 1, true)
+                .expect("-Infinity string accepted");
+        assert_eq!(extract_x(&ninf_ev), FloatVal::neg_inf(FloatType::F64));
+
+        // Follow-up fix contract: seen_json should accept exact signed-zero wire encodings
+        // (such as "-0.0" / "+0.0" or a tagged float object) and decode "-0.0" to bits
+        // 0x8000_0000_0000_0000. Today seen_json rejects both strings with an error.
+        let neg_zero_err =
+            trace_json_event(&program, "t.jsonl", r#"{"state":{"x":"-0.0"}}"#, 1, true)
+                .expect_err("today seen_json rejects \"-0.0\"");
+        assert!(
+            neg_zero_err.message.contains("expected f64"),
+            "unexpected diagnostic: {}",
+            neg_zero_err.message
+        );
+
+        let pos_zero_err =
+            trace_json_event(&program, "t.jsonl", r#"{"state":{"x":"+0.0"}}"#, 1, true)
+                .expect_err("today seen_json rejects \"+0.0\"");
+        assert!(
+            pos_zero_err.message.contains("expected f64"),
+            "unexpected diagnostic: {}",
+            pos_zero_err.message
+        );
+    }
+
+    #[test]
+    fn characterization_seen_json_double_rounds_f16_and_f8_decimal_midpoints() {
+        // f16 witness: 1.0004882812500000001 = 1 + 2^-11 + 10^-19 > midpoint(0x3C00, 0x3C01).
+        // Follow-up fix contract: direct decimal-to-f16 RNE yields 0x3C01.
+        // Today seen_json routes through serde_json::Number::as_f64() -> FloatVal::from_f64,
+        // double-rounding down to 0x3C00.
+        let f16_prog = load_float_program("f16", "0.0f16");
+        let f16_ev = trace_json_event(
+            &f16_prog,
+            "t.jsonl",
+            r#"{"state":{"x":1.0004882812500000001}}"#,
+            1,
+            true,
+        )
+        .expect("f16 JSON number parses");
+        assert_eq!(extract_x(&f16_ev), FloatVal::from_bits(FloatType::F16, 0x3C00));
+
+        // f8 (OCP E4M3FN) witness: 1.0625000000000000001 = 1 + 2^-4 + 10^-19 > midpoint(0x38, 0x39).
+        // Follow-up fix contract: direct decimal-to-f8 RNE yields 0x39.
+        // Today seen_json routes through f64 and double-rounds down to 0x38.
+        let f8_prog = load_float_program("f8", "0.0f8");
+        let f8_ev = trace_json_event(
+            &f8_prog,
+            "t.jsonl",
+            r#"{"state":{"x":1.0625000000000000001}}"#,
+            1,
+            true,
+        )
+        .expect("f8 JSON number parses");
+        assert_eq!(extract_x(&f8_ev), FloatVal::from_bits(FloatType::F8, 0x38));
+    }
+}

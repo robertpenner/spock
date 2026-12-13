@@ -1622,3 +1622,212 @@ fn parse_int_interval_lambda(sexp: &Sexp) -> Option<(i64, i64)> {
     }
     Some((lo?, hi?))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use spock_ir::float::{FloatType, FloatVal};
+
+    use super::parse_float;
+    use crate::{
+        sexp,
+        solver::{CheckSat, Session, Solver},
+    };
+
+    fn parse_sexp(src: &str) -> sexp::Sexp {
+        let (s, rest) = sexp::parse_one(src).unwrap_or_else(|e| panic!("bad sexp `{src}`: {e}"));
+        assert!(rest.trim().is_empty(), "trailing tokens in `{src}`: `{rest}`");
+        s
+    }
+
+    fn installed_solvers() -> Vec<Solver> {
+        let mut out = vec![Solver::Z3];
+        if std::process::Command::new("cvc5").arg("--version").output().is_ok() {
+            out.push(Solver::Cvc5);
+        }
+        out
+    }
+
+    #[test]
+    fn parse_float_supported_smt_forms_decode_exact_bits() {
+        let cases = [
+            // f16 (E=5, S=11 -> 10 explicit significand bits)
+            ("(_ +zero 5 11)", FloatType::F16, FloatVal::from_bits(FloatType::F16, 0x0000)),
+            ("(_ -zero 5 11)", FloatType::F16, FloatVal::from_bits(FloatType::F16, 0x8000)),
+            ("(_ +oo 5 11)", FloatType::F16, FloatVal::inf(FloatType::F16)),
+            ("(_ -oo 5 11)", FloatType::F16, FloatVal::neg_inf(FloatType::F16)),
+            ("(_ NaN 5 11)", FloatType::F16, FloatVal::nan(FloatType::F16)),
+            (
+                "(fp #b0 #b01111 #b0000000000)",
+                FloatType::F16,
+                FloatVal::from_bits(FloatType::F16, 0x3C00),
+            ),
+            // f32 (E=8, S=24 -> 23 explicit significand bits)
+            ("(_ +zero 8 24)", FloatType::F32, FloatVal::from_bits(FloatType::F32, 0x0000_0000)),
+            ("(_ -zero 8 24)", FloatType::F32, FloatVal::from_bits(FloatType::F32, 0x8000_0000)),
+            ("(_ +oo 8 24)", FloatType::F32, FloatVal::inf(FloatType::F32)),
+            ("(_ -oo 8 24)", FloatType::F32, FloatVal::neg_inf(FloatType::F32)),
+            ("(_ NaN 8 24)", FloatType::F32, FloatVal::nan(FloatType::F32)),
+            (
+                "(fp #b0 #x7f #b00000000000000000000000)",
+                FloatType::F32,
+                FloatVal::from_bits(FloatType::F32, 0x3f80_0000),
+            ),
+            // f64 (E=11, S=53 -> 52 explicit significand bits)
+            (
+                "(_ +zero 11 53)",
+                FloatType::F64,
+                FloatVal::from_bits(FloatType::F64, 0x0000_0000_0000_0000),
+            ),
+            (
+                "(_ -zero 11 53)",
+                FloatType::F64,
+                FloatVal::from_bits(FloatType::F64, 0x8000_0000_0000_0000),
+            ),
+            ("(_ +oo 11 53)", FloatType::F64, FloatVal::inf(FloatType::F64)),
+            ("(_ -oo 11 53)", FloatType::F64, FloatVal::neg_inf(FloatType::F64)),
+            ("(_ NaN 11 53)", FloatType::F64, FloatVal::nan(FloatType::F64)),
+            (
+                "(fp #b0 #b01111111111 #x0000000000000)",
+                FloatType::F64,
+                FloatVal::from_bits(FloatType::F64, 0x3ff0_0000_0000_0000),
+            ),
+        ];
+
+        for (term, ft, expected) in cases {
+            let decoded = parse_float(&parse_sexp(term), ft)
+                .unwrap_or_else(|e| panic!("failed to decode `{term}` as {ft}: {e}"));
+            assert_eq!(decoded, expected, "term={term} ft={ft}");
+        }
+    }
+
+    #[test]
+    fn characterization_parse_float_rejects_bv_indexed_and_to_fp_terms() {
+        // Follow-up fix contract: parse_float should decode valid SMT-LIB2 float model
+        // forms including `(fp (_ bvS 1) (_ bvE eb) (_ bvM mb))` and
+        // `((_ to_fp eb sb) #x...)` into FloatVal::from_bits(F64, 0x3ff0_0000_0000_0000).
+        // Today parse_float rejects both with Err.
+        let bv_indexed = parse_sexp("(fp (_ bv0 1) (_ bv1023 11) (_ bv0 52))");
+        let err_bv = parse_float(&bv_indexed, FloatType::F64)
+            .expect_err("today parse_float rejects (_ bvN W) inside (fp ...)");
+        assert!(err_bv.contains("bad fp sign"), "unexpected error: {err_bv}");
+
+        let to_fp = parse_sexp("((_ to_fp 11 53) #x3ff0000000000000)");
+        let err_to_fp = parse_float(&to_fp, FloatType::F64)
+            .expect_err("today parse_float rejects ((_ to_fp 11 53) #x...)");
+        assert!(err_to_fp.contains("expected SMT float term"), "unexpected error: {err_to_fp}");
+    }
+
+    #[test]
+    fn characterization_parse_float_accepts_malformed_widths_without_validation() {
+        // Follow-up fix contract: parse_float should verify that sign width == 1,
+        // exponent width == ft.exp_bits(), and significand width == ft.mant_bits(),
+        // returning Err on mismatched widths instead of silently assembling corrupt bits.
+        // Today parse_float ignores the sign width and never checks (eb, mb) against ft.
+
+        // f16 +0.0 (5-bit exp, 10-bit mant) decoded as f64 silently succeeds as 0.0f64.
+        let f16_zero = parse_sexp("(fp #b0 #b00000 #b0000000000)");
+        assert_eq!(
+            parse_float(&f16_zero, FloatType::F64).expect("today width mismatch silently succeeds"),
+            FloatVal::from_bits(FloatType::F64, 0)
+        );
+
+        // f16 +1.0 (0x3C00) decoded as f64 silently succeeds with raw bits 0x3C00 (an f64 subnormal!).
+        let f16_one = parse_sexp("(fp #b0 #b01111 #b0000000000)");
+        assert_eq!(
+            parse_float(&f16_one, FloatType::F64).expect("today width mismatch silently succeeds"),
+            FloatVal::from_bits(FloatType::F64, 0x3C00)
+        );
+
+        // Multi-bit sign `#b10` with f64 widths: `2u64 << 63` shifts bit 1 off the top of u64,
+        // silently dropping the sign and returning +1.0f64 (0x3ff0_0000_0000_0000).
+        let bad_sign = parse_sexp("(fp #b10 #b01111111111 #x0000000000000)");
+        assert_eq!(
+            parse_float(&bad_sign, FloatType::F64)
+                .expect("today multi-bit sign silently succeeds"),
+            FloatVal::from_bits(FloatType::F64, 0x3ff0_0000_0000_0000)
+        );
+    }
+
+    #[test]
+    fn characterization_live_solver_float_model_capture_decodes_witnesses() {
+        let formats: &[(FloatType, u32, u32, &str, FloatVal)] = &[
+            (
+                FloatType::F16,
+                5,
+                11,
+                "(fp #b0 #b00000 #b0000000001)",
+                FloatVal::from_bits(FloatType::F16, 0x0001),
+            ),
+            (
+                FloatType::F32,
+                8,
+                24,
+                "(fp #b0 #b00000000 #b00000000000000000000001)",
+                FloatVal::from_bits(FloatType::F32, 0x0000_0001),
+            ),
+            (
+                FloatType::F64,
+                11,
+                53,
+                "(fp #b0 #b00000000000 #x0000000000001)",
+                FloatVal::from_bits(FloatType::F64, 0x0000_0000_0000_0001),
+            ),
+        ];
+
+        for solver in installed_solvers() {
+            let mut session = Session::start(solver, Duration::from_secs(10), false)
+                .unwrap_or_else(|e| panic!("failed to start {solver:?}: {e}"));
+
+            for &(ft, eb, sb, subnormal_smt, subnormal_val) in formats {
+                let cases: &[(&str, String, FloatVal)] = &[
+                    (
+                        "normal_1_5",
+                        format!("((_ to_fp {eb} {sb}) RNE 1.5)"),
+                        FloatVal::from_f64(ft, 1.5),
+                    ),
+                    ("min_subnormal", subnormal_smt.to_owned(), subnormal_val),
+                    ("pos_zero", format!("(_ +zero {eb} {sb})"), FloatVal::from_f64(ft, 0.0)),
+                    ("neg_zero", format!("(_ -zero {eb} {sb})"), FloatVal::from_f64(ft, -0.0)),
+                    ("pos_inf", format!("(_ +oo {eb} {sb})"), FloatVal::inf(ft)),
+                    ("neg_inf", format!("(_ -oo {eb} {sb})"), FloatVal::neg_inf(ft)),
+                    ("nan", format!("(_ NaN {eb} {sb})"), FloatVal::nan(ft)),
+                ];
+
+                for (name, smt_expr, expected) in cases {
+                    session.reset().expect("reset session");
+                    let query = format!(
+                        "(declare-const x (_ FloatingPoint {eb} {sb}))\n\
+                         (assert (= x {smt_expr}))\n"
+                    );
+                    session.send(&query).expect("send query");
+                    assert_eq!(
+                        session.check_sat().expect("check-sat"),
+                        CheckSat::Sat,
+                        "solver={solver:?} ft={ft} case={name}"
+                    );
+                    let vals = session.get_values(&["x".to_owned()]).expect("get-value");
+                    let decoded = parse_float(&vals[0], ft).unwrap_or_else(|e| {
+                        panic!(
+                            "solver={solver:?} ft={ft} case={name} emitted {:?}: {e}",
+                            vals[0]
+                        )
+                    });
+                    if expected.is_nan() {
+                        assert!(
+                            decoded.is_nan(),
+                            "solver={solver:?} ft={ft} case={name}: expected NaN, got {decoded:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            decoded, *expected,
+                            "solver={solver:?} ft={ft} case={name} raw={:?}",
+                            vals[0]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
