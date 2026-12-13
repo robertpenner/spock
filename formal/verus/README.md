@@ -86,7 +86,7 @@ Verifies the CTL branching-time model checker from [`crates/spock_engine/src/bra
 Verified properties (65 obligations, 0 errors, 0 `assume` / `admit` / `external_body`):
 
 1. **Exact EF & AF rank computation (`Check::ranks`, `Check::reach_ranks`)**
-   - **EF mode (`all == false`)**: `ranks[s]` equals the exact minimum number of steps to reach `target` (or `NEVER = u32::MAX` iff `target` is unreachable from `s`), with `ranks[s] < num_states < NEVER` and overflow-free `ranks[t] + 1` proved via pigeonhole.
+   - **EF mode (`all == false`)**: `ranks[s]` equals the exact minimum number of steps to reach `target` (or `NEVER = u32::MAX` iff `target` is unreachable from `s`), with finite `ranks[s] < num_states < NEVER` and overflow-free `ranks[t] + 1` proved via pigeonhole.
    - **AF mode (`all == true`)**: `ranks[s]` equals the exact minimum layered universal admission depth (or `NEVER` iff `s` can avoid `target` indefinitely via a deadlock or cycle), using `left[s]` countdown over duplicate-free transpose adjacency lists.
    - **`Check::reach_ranks`**: applies `fair_states` filtering for `PossiblyFair` (when configured) and leaves `Possibly` unfiltered.
 

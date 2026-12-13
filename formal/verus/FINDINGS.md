@@ -88,7 +88,7 @@ Severity scale:
 - **Surfaced by**: Proving `ranks_exact` in `formal/verus/branch_ctl.rs` uses the sufficient preconditions `Graph::wf()` (irreflexive, duplicate-free adjacency, and `num_states < u32::MAX`) and `is_reverse_of`, from which pigeonhole (`ranks[u] <= queue_pos < num_states < NEVER`) proves both overflow freedom and `ranks[i] != NEVER`.
 
 ### 9. `Check::decide` and `Check::failure` index `ranks` / `truth` with `initial` state IDs without bounds checks (Latent / Contract Risk)
-- **Location**: `crates/spock_engine/src/branch.rs:277`, `crates/spock_engine/src/branch.rs:281`, `crates/spock_engine/src/branch.rs:312`, `crates/spock_engine/src/branch.rs:319`, `crates/spock_engine/src/branch.rs:324`
+- **Location**: `crates/spock_engine/src/branch.rs:277`, `crates/spock_engine/src/branch.rs:281`, `crates/spock_engine/src/branch.rs:314-315`, `crates/spock_engine/src/branch.rs:320`, `crates/spock_engine/src/branch.rs:325`
 - **Observation**: Unlike `past::product::check` (which explicitly checks `initial` bounds and returns an error), `Check::decide` and `Check::failure` index `ranks[s as usize]` and `truth[s as usize]` directly for every `s` in `initial`.
 - **Consequence**: Passing an out-of-bounds state ID in `initial` panics with an index-out-of-bounds error. Safe under current callers (`search.rs` constructs `initial` from IDs interned into the same `Graph`).
 - **Surfaced by**: Proving `Check::decide` and `Check::failure` in `formal/verus/branch_ctl.rs` required `forall |i| initial@[i] < self.next.num_states` as an explicit precondition.
