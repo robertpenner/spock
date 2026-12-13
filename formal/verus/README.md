@@ -55,10 +55,30 @@ Verified properties (36 obligations in `past_product.rs`, 80 total across both m
    - `Err(ProductError::AtomError(e))` is witnessed by `atom_error_witness`: `atom(st, &a)` returned `Err(e)` for some valid state `st < graph.num_states` and some `Node::Atom(a)` in `plan`.
    - `Err(ProductError::ProductLimitExceeded(lim))` implies `lim == limit`, and `Product::discover` returns it only when `nodes.len() >= limit`.
 
+### `past_lower.rs`
+
+Verifies AST-to-DAG lowering and property eligibility from [`crates/spock_engine/src/past/lower.rs`](../../crates/spock_engine/src/past/lower.rs) and [`crates/spock_ir/src/past.rs`](../../crates/spock_ir/src/past.rs) (`PastFormula`, `Temporal::past_safety`, `Temporal::contains_past`, `AtomTable`, `lower_formula`, `lower_properties`), importing `past_monitor.rs` and composing with its verified `MonitorPlan::new` and `satisfies_at` specs.
+
+Verified properties (16 obligations in `past_lower.rs`, 60 total across `past_lower.rs` + `past_monitor.rs`, 0 errors, 0 `assume` / `admit` / `external_body`):
+
+1. **Exact AST-to-DAG trace semantic preservation (`lower_formula`, `lower_properties`)**
+   - Every lowered root node `r` evaluates via `MonitorPlan`'s `satisfies_at` to the exact same boolean value as direct recursive `formula_satisfies_at` over the source `PastFormula` AST on every finite trace and every index `0 <= i < trace.len()`.
+   - Lowering multiple `always(pure-past)` properties into one shared DAG preserves all previously lowered roots' semantics (`lemma_node_matches_formula_extend`) and preserves source property ordering (`prop_indices` strictly increasing).
+
+2. **`MonitorPlan::new` infallibility**
+   - Postorder lowering maintains `dag_valid(nodes@)` and `root.0 < nodes@.len()`, discharging the `Err(_)` arm of `MonitorPlan::new(nodes, &roots)` with `vstd::pervasive::unreached()` (matching the `.expect(...)` at `crates/spock_engine/src/past/lower.rs:85`).
+
+3. **Exact eligibility biconditional**
+   - `lower_properties` returns `Err(LowerError::InvalidPastPlacement(p))` if and only if some property contains a `Past` subformula outside top-level `Always(Past(_))`, with `p` witnessing a concrete offending property index.
+   - `Ok(lowered)` has `lowered.plan.is_some()` if and only if at least one property matches `Always(Past(_))`, and every such property appears as a root in `lowered.plan`.
+
+4. **Atom deduplication (`AtomTable`)**
+   - `AtomTable::intern` preserves uniqueness of stored predicate `FnId`s and keeps all `Node::Atom` indices in bounds of `predicates`.
+
 ### Proof Boundary (What Remains Outside Verus)
 
 - `past_product.rs` proves soundness, minimality, and completeness **relative to the supplied `Graph` and `initial` slice**. That the supplied graph is complete (no state/depth budget truncation, no POR, no COI dead-field projection), that state IDs preserve whole-state identity, and that `check_model` enforces model eligibility are outside the Verus proof (see `FINDINGS.md` §4).
-- These files are standalone Verus models that mirror `crates/spock_engine/src/past.rs` and `crates/spock_engine/src/past/product.rs` rather than compiling the production crate directly; correspondence between the Rust crate and the Verus models is maintained by inspection.
+- These files are standalone Verus models that mirror `crates/spock_engine/src/past.rs`, `crates/spock_engine/src/past/lower.rs`, and `crates/spock_engine/src/past/product.rs` rather than compiling the production crate directly; correspondence between the Rust crate and the Verus models is maintained by inspection.
 
 ### `FINDINGS.md`
 
@@ -69,6 +89,9 @@ Running log of potential bugs, unchecked preconditions, and specification or tes
 ```bash
 # Verify past_monitor.rs standalone (44 verified, 0 errors)
 verus --triggers-mode silent formal/verus/past_monitor.rs
+
+# Verify past_lower.rs + past_monitor.rs end-to-end (60 verified, 0 errors)
+verus --triggers-mode silent --rlimit 20 formal/verus/past_lower.rs
 
 # Verify past_product.rs + past_monitor.rs end-to-end (80 verified, 0 errors)
 verus --triggers-mode silent --rlimit 20 formal/verus/past_product.rs

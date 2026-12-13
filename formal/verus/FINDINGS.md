@@ -11,18 +11,20 @@ Severity scale:
 
 ## `crates/spock_engine/src/past.rs` (`formal/verus/past_monitor.rs`)
 
-### 1. `MonitorPlan::label` does not validate `MonitorBits` length (Latent / Contract Risk)
+### 1. `MonitorPlan::label` does not validate `MonitorBits` length (Latent / Contract Risk — Resolved)
 - **Location**: `crates/spock_engine/src/past.rs:146-148`, `crates/spock_engine/src/past.rs:70-72`
-- **Observation**: `MonitorPlan::advance` checks `assert_eq!(previous.0.len(), self.bit_count.div_ceil(64))` (`past.rs:140`), ensuring `previous` matches the plan's bitset width. `MonitorPlan::label` has no corresponding check and indexes directly into `self.0[index / 64]` via `MonitorBits::get`.
-- **Consequence**: Passing a `MonitorBits` created by a different `MonitorPlan` with fewer words panics with an out-of-bounds slice index; passing one with the same or more words silently reads the wrong slot. Today `MonitorBits` is `pub(crate)` and only paired with its originating plan in `past/product.rs`, so no current caller triggers this.
+- **Observation**: `MonitorPlan::advance` checks `assert_eq!(previous.0.len(), self.bit_count.div_ceil(64))` (`past.rs:140`), ensuring `previous` matches the plan's bitset width. `MonitorPlan::label` had no corresponding check and indexed directly into `self.0[index / 64]` via `MonitorBits::get`.
+- **Consequence**: Passing a `MonitorBits` created by a different `MonitorPlan` with fewer words panicked with an out-of-bounds slice index; passing one with the same or more words silently read the wrong slot.
 - **Surfaced by**: Proving index safety in `MonitorPlan::label` required `bits.words@.len() == word_count(self.bit_count)` as an explicit precondition.
+- **Resolution**: Added `assert_eq!(bits.0.len(), self.bit_count.div_ceil(64));` to `MonitorPlan::label` in `crates/spock_engine/src/past.rs` (matching `advance`) and a `#[should_panic]` regression test (`label_rejects_mismatched_monitor_bits`) in `crates/spock_engine/src/past/tests.rs`.
 
-### 2. Bitwise stutter-idempotence test excludes `PrevDistinct` (Spec / Test Gap)
+### 2. Bitwise stutter-idempotence test excludes `PrevDistinct` (Spec / Test Gap — Resolved)
 - **Location**: `crates/spock_engine/src/past/tests.rs:107-116`
 - **Observation**: `bitwise_idempotence_for_the_proved_monitor_fragment` calls `formulas(2, false, false)`, excluding both raw previous (`Previously` / `WeakPreviously`) and `PrevDistinct`.
-- **Consequence**: The test suite does not cover `PrevDistinct` under whole-state bitwise stutter-idempotence, even though `MonitorPlan::advance` is bitwise stutter-idempotent for the entire fragment without `Previously` or `WeakPreviously`, including `PrevDistinct` (proved in `formal/verus/past_monitor.rs` via `lemma_advance_stutter_idempotent`). Two distinct properties are easy to conflate here:
+- **Consequence**: The test suite did not cover `PrevDistinct` under whole-state bitwise stutter-idempotence, even though `MonitorPlan::advance` is bitwise stutter-idempotent for the entire fragment without `Previously` or `WeakPreviously`, including `PrevDistinct` (proved in `formal/verus/past_monitor.rs` via `lemma_advance_stutter_idempotent`). Two distinct properties are easy to conflate here:
   - A `PrevDistinct` node's own truth value is always unchanged on a `UserStep::Stutter` step (it retains `previous[i]`), regardless of whether its operand contains `Previously` or `WeakPreviously`.
   - Whole-packed-state (`MonitorBits`) bitwise stutter-idempotence holds when the entire plan DAG excludes `Previously` and `WeakPreviously`; if any `Previously` or `WeakPreviously` node appears anywhere in the plan (inside `PrevDistinct`'s operand or as a separate subformula), that node's retained bit can change on a stutter step even though `PrevDistinct`'s own bit stays fixed.
+- **Resolution**: Added `bitwise_idempotence_including_prev_distinct` in `crates/spock_engine/src/past/tests.rs` exercising `formulas(2, false, true)` across all prefixes through length 4.
 
 ---
 
@@ -57,3 +59,19 @@ Severity scale:
 - **Location**: `crates/spock_engine/src/past.rs:66-76`, `crates/spock_engine/src/past.rs:156`, `crates/spock_engine/src/past/product.rs:97-100`
 - **Observation**: `Product::seen` deduplicates `(u32, MonitorBits)` using Rust's derived `PartialEq`/`Eq`/`Hash` on `Box<[u64]>`, comparing full 64-bit words rather than only the `bit_count` active bits.
 - **Verification**: Proved in `formal/verus/past_monitor.rs` (`MonitorBits::wf` / `lemma_bits_match_trace_congr` in `past_product.rs`) that `MonitorPlan::observe` always zero-initializes all words and only sets indices `< bit_count`, so trailing padding bits in the last `u64` are always 0 and word equality is equivalent to active-bit equality. Worth preserving if `MonitorBits` is ever mutated in place or pooled across steps.
+
+---
+
+## `crates/spock_engine/src/past/lower.rs` (`formal/verus/past_lower.rs`)
+
+### 6. Unchecked `usize as u32` cast when interning atom indices (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/past/lower.rs:42`
+- **Observation**: `lower` assigns each newly interned `FnId` the index `past.predicates.len() as u32` with no bounds check.
+- **Consequence**: Safe in practice because `spock_ir::FnId` is itself backed by `u32` and `HashMap::entry` deduplicates predicates, so `predicates.len()` cannot exceed `2^32` (and at `2^32 - 1` the final index is `u32::MAX`). Still, safety depends on `FnId`'s global cardinality rather than a local check.
+- **Surfaced by**: Proving `AtomTable::intern` in `formal/verus/past_lower.rs` required bounding `total_past_nodes(props@, props@.len()) <= u32::MAX` (which implies `predicates.len() < u32::MAX` before every insertion).
+
+### 7. `MonitorPlan::new(...).expect(...)` in `Properties::lower` is unreachable (Verified Invariant)
+- **Location**: `crates/spock_engine/src/past/lower.rs:85`
+- **Observation**: `Properties::lower` calls `MonitorPlan::new(nodes, &roots).expect("postorder lowering satisfies MonitorPlan invariants")`.
+- **Verification**: Proved unreachable in `formal/verus/past_lower.rs` (`lower_properties` discharges the `Err(_)` branch with `unreached()`): postorder lowering preserves `dag_valid(nodes@)` and every pushed root satisfies `root.0 < nodes@.len()`, which matches the exact `Ok` biconditional proved for `MonitorPlan::new` in `past_monitor.rs`.
+
