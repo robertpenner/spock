@@ -548,22 +548,18 @@ describe("spock-trace", () => {
         RangeError,
       );
 
-      // Follow-up fix contract: observing JS -0 against State::to_neg_zero (x = -0.0f64)
-      // must match via an exact float wire encoding. Today JSON.stringify(-0) emits 0,
-      // which fails canonical bit-equality matching against -0.0f64 in spock_engine::trace.
-      await assert.rejects(
-        () =>
-          expectConforms(specPath, "m", { daemon: false, partial: true }, (rec) => {
-            rec.init({ x: 0 });
-            rec.step("to_neg_zero", { x: -0 });
-          }),
-        (err) => {
-          assert.ok(err instanceof SpockConformanceError);
-          assert.equal(err.exitCode, 14);
-          assert.equal(err.report.outcome.kind, "diverges");
-          return true;
+      // Negative zero serialization: observing JS -0 against State::to_neg_zero (x = -0.0f64)
+      // emits -0.0 in NDJSON and matches canonical bit-equality in spock_engine::trace.
+      const negZeroMatch = await expectConforms(
+        specPath,
+        "m",
+        { daemon: false, partial: true },
+        (rec) => {
+          rec.init({ x: 0 });
+          rec.step("to_neg_zero", { x: -0 });
         },
       );
+      assert.equal(negZeroMatch.outcome.kind, "matches");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
