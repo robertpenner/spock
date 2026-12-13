@@ -1,0 +1,59 @@
+# Verus Verification Findings Log
+
+Running log of potential bugs, unchecked preconditions, and specification or test gaps surfaced while formally verifying `spock_engine` modules with Verus.
+
+Severity scale:
+- **Bug**: Confirmed incorrect behavior on valid input.
+- **Latent / Contract Risk**: Sound under current callers, but relies on an unchecked invariant or implicit caller contract that would fail silently or panic if a future caller violates it.
+- **Spec / Test Gap**: Implementation is correct, but tests or documentation understate or misstate the actual contract.
+
+---
+
+## `crates/spock_engine/src/past.rs` (`formal/verus/past_monitor.rs`)
+
+### 1. `MonitorPlan::label` does not validate `MonitorBits` length (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/past.rs:146-148`, `crates/spock_engine/src/past.rs:70-72`
+- **Observation**: `MonitorPlan::advance` checks `assert_eq!(previous.0.len(), self.bit_count.div_ceil(64))` (`past.rs:140`), ensuring `previous` matches the plan's bitset width. `MonitorPlan::label` has no corresponding check and indexes directly into `self.0[index / 64]` via `MonitorBits::get`.
+- **Consequence**: Passing a `MonitorBits` created by a different `MonitorPlan` with fewer words panics with an out-of-bounds slice index; passing one with the same or more words silently reads the wrong slot. Today `MonitorBits` is `pub(crate)` and only paired with its originating plan in `past/product.rs`, so no current caller triggers this.
+- **Surfaced by**: Proving index safety in `MonitorPlan::label` required `bits.words@.len() == word_count(self.bit_count)` as an explicit precondition.
+
+### 2. Bitwise stutter-idempotence test excludes `PrevDistinct` (Spec / Test Gap)
+- **Location**: `crates/spock_engine/src/past/tests.rs:107-116`
+- **Observation**: `bitwise_idempotence_for_the_proved_monitor_fragment` calls `formulas(2, false, false)`, excluding both raw previous (`Previously` / `WeakPreviously`) and `PrevDistinct`.
+- **Consequence**: The test suite does not cover `PrevDistinct` under whole-state bitwise stutter-idempotence, even though `MonitorPlan::advance` is bitwise stutter-idempotent for the entire fragment without `Previously` or `WeakPreviously`, including `PrevDistinct` (proved in `formal/verus/past_monitor.rs` via `lemma_advance_stutter_idempotent`). Two distinct properties are easy to conflate here:
+  - A `PrevDistinct` node's own truth value is always unchanged on a `UserStep::Stutter` step (it retains `previous[i]`), regardless of whether its operand contains `Previously` or `WeakPreviously`.
+  - Whole-packed-state (`MonitorBits`) bitwise stutter-idempotence holds when the entire plan DAG excludes `Previously` and `WeakPreviously`; if any `Previously` or `WeakPreviously` node appears anywhere in the plan (inside `PrevDistinct`'s operand or as a separate subformula), that node's retained bit can change on a stutter step even though `PrevDistinct`'s own bit stays fixed.
+
+---
+
+## `crates/spock_engine/src/past/product.rs` (`formal/verus/past_product.rs`)
+
+### 3. `partition_point` assumes `Graph::successors` is sorted and has no self-edges (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/past/product.rs:63-66`
+- **Observation**: To iterate successors in deterministic state-ID order with the implicit stutter edge `*from` inserted in sorted position, `check` computes:
+  ```rust
+  let others = graph.successors(*from);
+  let at = others.partition_point(|to| to < from);
+  for to in others[..at].iter().copied().chain([*from]).chain(others[at..].iter().copied()) {
+  ```
+- **Consequence**: `slice::partition_point` performs binary search and requires `others` to be partitioned by `to < from`. If a `Graph` ever had unsorted adjacency lists, `partition_point` would still visit every element of `others` (so soundness/completeness would hold), but deterministic exploration order would break. If a `Graph` ever included a self-edge `(*from, *from)` in `others`, `*from` would be visited twice (redundant work, though deduplicated by `seen`).
+- **Verification of current callers**: Checked `crates/spock_engine/src/live.rs:67-96`: `Graph::new` explicitly strips `s == t`, calls `sort_unstable()`, and deduplicates each state's slice. No bug today, but `Graph::successors` relies on `Graph::new` upholding this invariant with no debug assertion at the consumer site.
+- **Surfaced by**: Modeling `Graph` in `formal/verus/past_product.rs` required explicitly stating what `Graph::wf()` guarantees about `adj`.
+
+### 4. `past::product::check` relies on callers to prevent partial-graph, POR, and COI reductions (Latent / Contract Risk)
+- **Location**: `crates/spock_engine/src/past/product.rs:41-55`, `crates/spock_engine/src/search.rs:1173`, `crates/spock_engine/src/search.rs:1294`, `crates/spock_engine/src/por.rs:45-53`, `crates/spock_ir/src/coi.rs:63-68`
+- **Observation**: `check_model` refuses `symmetry`, `view`, `constraints`, `step_constraints`, and `fairness` because those alter the reachable graph or merge distinct user states. Soundness and completeness of `past::product::check` also depend on three additional conditions that `check_model` cannot see from `&Model` alone:
+  1. The base graph was not truncated by a state or depth budget.
+  2. Partial-order reduction (POR) did not omit interleavings.
+  3. Cone-of-Influence (COI) dead-field projection did not merge two unequal user states (which would turn a `UserStep::Change` into a `UserStep::Stutter` for `PrevDistinct`).
+- **Verification of current callers**: Checked all three in the current codebase:
+  1. `search.rs:1294` only runs `search.temporal(...)` when `outcome == Outcome::Ok` (budget-stopped searches do not produce `Outcome::Ok`).
+  2. `por.rs:47` disables POR whenever `!m.properties.is_empty()`.
+  3. `coi.rs:67` disables COI whenever any property is not `temporal_is_state_only` (which excludes `Past`).
+- **Consequence**: No bug today, but all three invariants are enforced in separate crates/modules (`spock_ir::coi`, `spock_engine::por`, `spock_engine::search`) rather than near `past::product::check`. If a future optimization enables POR or COI for `Past` properties without guarding `PrevDistinct` / interleaving sensitivity, `past::product::check` would silently accept the reduced graph and could miss violations or misclassify `Change` as `Stutter`.
+- **Surfaced by**: `formal/verus/past_product.rs` proves soundness, minimality, and completeness *relative to the supplied `Graph` and `initial` slice* (`valid_prefix(graph, initial@, trace)`). That the supplied `graph` is the complete user-state transition graph, that state IDs preserve whole-state identity (so `from == to` matches `UserStep::Stutter`), and that `check_model` rejects unsupported model features are outside the Verus proof and rely on the caller-side invariants audited above.
+
+### 5. `MonitorBits` structural equality depends on canonical zeroed padding bits (Verified Invariant)
+- **Location**: `crates/spock_engine/src/past.rs:66-76`, `crates/spock_engine/src/past.rs:156`, `crates/spock_engine/src/past/product.rs:97-100`
+- **Observation**: `Product::seen` deduplicates `(u32, MonitorBits)` using Rust's derived `PartialEq`/`Eq`/`Hash` on `Box<[u64]>`, comparing full 64-bit words rather than only the `bit_count` active bits.
+- **Verification**: Proved in `formal/verus/past_monitor.rs` (`MonitorBits::wf` / `lemma_bits_match_trace_congr` in `past_product.rs`) that `MonitorPlan::observe` always zero-initializes all words and only sets indices `< bit_count`, so trailing padding bits in the last `u64` are always 0 and word equality is equivalent to active-bit equality. Worth preserving if `MonitorBits` is ever mutated in place or pooled across steps.
