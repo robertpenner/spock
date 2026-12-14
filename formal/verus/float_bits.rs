@@ -11,7 +11,7 @@
 //!    `negate`/`abs` involutions, and strict injectivity of the `total_cmp` sort key.
 //! 4. Exact double-rounding witnesses for the legacy `f64`-intermediate path (`1.0004882812500000001f16`
 //!    and `1.0625000000000000001f8`).
-//! 5. Exact single-rounding correctness proofs for `round_q_to_f16` and `round_q_to_f8e4m3fn`
+//! 5. Exact single-rounding correctness proofs for `round_scaled_to_f16` and `round_scaled_to_f8e4m3fn`
 //!    across all `u64` scaled magnitudes and inexact flags: panic-freedom, canonical output,
 //!    exact nearest-neighbor + ties-to-even optimality over `int`, and concrete witnesses
 //!    confirming `1.0004882812500000001f16 -> 0x3C01`, `2049 + 2^-42 -> 0x6801`, and
@@ -1194,7 +1194,7 @@ fn main() {}
 
 // ---------------------------------------------------------------------------
 // Exact single-rounding decimal-to-f16 / decimal-to-f8 kernels
-// (mirroring `round_q_to_f16` and `round_q_to_f8e4m3fn` in `crates/spock_ir/src/float.rs`)
+// (mirroring `round_scaled_to_f16` and `round_scaled_to_f8e4m3fn` in `crates/spock_ir/src/float.rs`)
 // ---------------------------------------------------------------------------
 
 pub open spec fn spec_pow2(n: nat) -> int
@@ -1602,86 +1602,108 @@ proof fn lemma_f8_mag_fields(exp: u8, frac: u8)
     }
 }
 
-/// Verified mirror of `round_q_to_f16`: panic-free, canonical, and mathematically optimal
+/// Verified mirror of `round_scaled_to_f16`: panic-free, canonical, and mathematically optimal
 /// IEEE 754 binary16 round-to-nearest-ties-to-even for all `(neg, q, inexact)`.
-pub fn round_q_to_f16(neg: bool, q: u64, inexact: bool) -> (res: u16)
+pub fn round_scaled_to_f16(neg: bool, q: u64, inexact: bool) -> (res: u16)
     ensures
         res == spec_canonical_f16(res),
         (res & 0x8000u16) == (if neg { 0x8000u16 } else { 0u16 }),
         spec_is_rne_f16_mag(q, inexact, res & 0x7FFFu16),
 {
     let sign: u16 = if neg { 0x8000u16 } else { 0u16 };
-    if q < 2048u64 {
+    if q == 0u64 {
         proof {
-            assert((q >> 1u64) < 1024u64) by (bit_vector) requires q < 2048u64;
+            assert((sign & 0x8000u16) == sign
+                && (sign & 0x7FFFu16) == 0u16
+                && (sign & 0x7C00u16) != 0x7C00u16) by (bit_vector)
+                requires sign == (if neg { 0x8000u16 } else { 0u16 });
+            assert(((0u16 >> 10u16) & 0x1Fu16) == 0u16 && (0u16 & 0x03FFu16) == 0u16
+                && ((1u16 >> 10u16) & 0x1Fu16) == 0u16 && (1u16 & 0x03FFu16) == 1u16) by (bit_vector);
         }
-        let mut mant: u16 = (q >> 1u64) as u16;
-        let odd_q: bool = (q & 1u64) != 0u64;
-        let odd_m: bool = (mant & 1u16) != 0u16;
+        return sign;
+    }
+    let bits: u32 = bit_width_u64(q);
+    let msb: u32 = bits - 1u32;
+    if msb < 11u32 {
         proof {
-            assert(mant <= 1023u16
-                && q == 2u64 * (mant as u64) + (if odd_q { 1u64 } else { 0u64 })) by (bit_vector)
+            assert(q < 2048u64 && (q >> 1u64) < 1024u64) by (bit_vector)
+                requires
+                    1u32 <= bits,
+                    bits <= 11u32,
+                    q < (1u64 << (bits as u64));
+        }
+        let mut mant: u64 = q >> 1u64;
+        let half_bit: u64 = q & 1u64;
+        proof {
+            assert(mant <= 1023u64
+                && q == 2u64 * mant + half_bit
+                && (half_bit == 0u64 || half_bit == 1u64)) by (bit_vector)
                 requires
                     q < 2048u64,
-                    mant == ((q >> 1u64) as u16),
-                    odd_q == ((q & 1u64) != 0u64);
+                    mant == (q >> 1u64),
+                    half_bit == (q & 1u64);
         }
         let mant0 = mant;
-        let round_up = odd_q && (inexact || odd_m);
+        let round_up = half_bit == 1u64 && (inexact || (mant & 1u64) == 1u64);
         if round_up {
-            mant = mant + 1u16;
+            mant = mant + 1u64;
         }
-        let res = sign | mant;
+        let mant16: u16 = mant as u16;
+        let res = sign | mant16;
         proof {
+            assert((mant16 & 1u16) == ((mant & 1u64) as u16)
+                && ((mant0 & 1u64) == 0u64 || (mant0 & 1u64) == 1u64)) by (bit_vector)
+                requires mant <= 1024u64, mant16 == (mant as u16);
             if round_up && !inexact {
-                assert((mant & 1u16) == 0u16) by (bit_vector)
-                    requires mant0 <= 1023u16, (mant0 & 1u16) != 0u16, mant == ((mant0 + 1u16) as u16);
+                assert((mant16 & 1u16) == 0u16) by (bit_vector)
+                    requires mant0 <= 1023u64, (mant0 & 1u64) == 1u64, mant16 == ((mant0 + 1u64) as u16);
             }
             assert((res & 0x8000u16) == sign
-                && (res & 0x7FFFu16) == mant
+                && (res & 0x7FFFu16) == mant16
                 && (res & 0x7C00u16) != 0x7C00u16) by (bit_vector)
                 requires
                     sign == (if neg { 0x8000u16 } else { 0u16 }),
-                    mant <= 1024u16,
-                    res == (sign | mant);
-            if mant == 1024u16 {
-                assert(((mant >> 10u16) & 0x1Fu16) == 1u16
-                    && (mant & 0x03FFu16) == 0u16
-                    && (mant & 1u16) == 0u16) by (bit_vector)
-                    requires mant == 1024u16;
-                let prev = (mant - 1u16) as u16;
-                let next = (mant + 1u16) as u16;
+                    mant <= 1024u64,
+                    mant16 == (mant as u16),
+                    res == (sign | mant16);
+            if mant16 == 1024u16 {
+                assert(((mant16 >> 10u16) & 0x1Fu16) == 1u16
+                    && (mant16 & 0x03FFu16) == 0u16
+                    && (mant16 & 1u16) == 0u16) by (bit_vector)
+                    requires mant16 == 1024u16;
+                let prev = (mant16 - 1u16) as u16;
+                let next = (mant16 + 1u16) as u16;
                 assert(prev == 1023u16 && next == 1025u16
                     && ((prev >> 10u16) & 0x1Fu16) == 0u16
                     && (prev & 0x03FFu16) == 1023u16
-                    && ((next >> 10u16) & 0x1Fu16) == 1u16
-                    && (next & 0x03FFu16) == 1u16) by (bit_vector)
-                    requires mant == 1024u16, prev == ((mant - 1u16) as u16), next == ((mant + 1u16) as u16);
+                    && next == ((1u16 << 10u16) | 1u16)) by (bit_vector)
+                    requires mant16 == 1024u16, prev == ((mant16 - 1u16) as u16), next == ((mant16 + 1u16) as u16);
+                lemma_f16_mag_fields(1u16, 1u16);
                 assert(spec_pow2(0nat) == 1int);
                 assert(spec_pow2(1nat) == 2int);
-                assert(spec_f16_val_2p25(mant) == 2048int);
+                assert(spec_f16_val_2p25(mant16) == 2048int);
                 assert(spec_f16_val_2p25(prev) == 2046int);
                 assert(spec_f16_val_2p25(next) == 2050int);
             } else {
-                assert(((mant >> 10u16) & 0x1Fu16) == 0u16
-                    && (mant & 0x03FFu16) == mant) by (bit_vector)
-                    requires mant <= 1023u16;
-                if mant > 0u16 {
-                    let prev = (mant - 1u16) as u16;
+                assert(((mant16 >> 10u16) & 0x1Fu16) == 0u16
+                    && (mant16 & 0x03FFu16) == mant16) by (bit_vector)
+                    requires mant16 <= 1023u16;
+                if mant16 > 0u16 {
+                    let prev = (mant16 - 1u16) as u16;
                     assert(((prev >> 10u16) & 0x1Fu16) == 0u16
                         && (prev & 0x03FFu16) == prev) by (bit_vector)
-                        requires prev == ((mant - 1u16) as u16), mant <= 1023u16, mant > 0u16;
+                        requires prev == ((mant16 - 1u16) as u16), mant16 <= 1023u16, mant16 > 0u16;
                 }
-                let next = (mant + 1u16) as u16;
-                if mant < 1023u16 {
+                let next = (mant16 + 1u16) as u16;
+                if mant16 < 1023u16 {
                     assert(((next >> 10u16) & 0x1Fu16) == 0u16
                         && (next & 0x03FFu16) == next) by (bit_vector)
-                        requires next == ((mant + 1u16) as u16), mant < 1023u16;
+                        requires next == ((mant16 + 1u16) as u16), mant16 < 1023u16;
                 } else {
                     assert(next == 1024u16
                         && ((next >> 10u16) & 0x1Fu16) == 1u16
                         && (next & 0x03FFu16) == 0u16) by (bit_vector)
-                        requires next == ((mant + 1u16) as u16), mant == 1023u16;
+                        requires next == ((mant16 + 1u16) as u16), mant16 == 1023u16;
                     assert(spec_pow2(0nat) == 1int);
                     assert(spec_pow2(1nat) == 2int);
                     assert(spec_f16_val_2p25(next) == 2048int);
@@ -1691,26 +1713,71 @@ pub fn round_q_to_f16(neg: bool, q: u64, inexact: bool) -> (res: u16)
         return res;
     }
 
-    let bits: u32 = bit_width_u64(q);
+    let shift: u32 = msb - 10u32;
+    let mut exp: u16 = (msb - 10u32) as u16;
+    let s64: u64 = shift as u64;
+    let one_sh: u64 = 1u64 << s64;
     proof {
-        assert((1u64 << 11u64) == 2048u64) by (bit_vector);
-        assert(bits >= 12u32) by (bit_vector)
+        assert(one_sh >= 2u64) by (bit_vector)
             requires
-                q >= 2048u64,
-                1u32 <= bits,
-                bits <= 64u32,
-                bits < 64u32 ==> q < (1u64 << (bits as u64));
+                1u64 <= s64,
+                s64 <= 53u64,
+                one_sh == (1u64 << s64);
     }
-    let mut exp: u32 = bits - 11u32;
-    if exp >= 31u32 {
+    let mut sig: u64 = q >> s64;
+    let rem: u64 = q & (one_sh - 1u64);
+    let half: u64 = 1u64 << ((shift - 1u32) as u64);
+    proof {
+        lemma_pow2_shift_u64(s64);
+        lemma_pow2_shift_u64((shift - 1u32) as u64);
+        assert(1024u64 <= sig && sig <= 2047u64
+            && half * 2u64 == one_sh
+            && half <= (1u64 << 52u64)) by (bit_vector)
+            requires
+                12u32 <= bits,
+                bits <= 64u32,
+                s64 == ((bits - 11u32) as u64),
+                (1u64 << ((bits - 1u32) as u64)) <= q,
+                bits < 64u32 ==> q < (1u64 << (bits as u64)),
+                sig == (q >> s64),
+                one_sh == (1u64 << s64),
+                half == (1u64 << ((bits - 12u32) as u64));
+        assert((half as int) * 2int == spec_pow2(s64 as nat));
+    }
+    let sig0 = sig;
+    let exp0 = exp;
+    let round_up = rem > half || (rem == half && (inexact || (sig & 1u64) == 1u64));
+    if round_up {
+        sig = sig + 1u64;
+        if sig == 2048u64 {
+            sig = 1024u64;
+            exp = exp + 1u16;
+        }
+    }
+    if exp >= 31u16 {
         let res = sign | 0x7C00u16;
         proof {
-            assert((1u64 << 41u64) == 2_199_023_255_552u64) by (bit_vector);
-            assert(q >= (1u64 << 41u64)) by (bit_vector)
-                requires
-                    bits >= 42u32,
-                    bits <= 64u32,
-                    (1u64 << ((bits - 1u32) as u64)) <= q;
+            if exp0 >= 31u16 {
+                assert((1u64 << 41u64) == 2_199_023_255_552u64) by (bit_vector);
+                assert(q >= (1u64 << 41u64)) by (bit_vector)
+                    requires
+                        bits >= 42u32,
+                        bits <= 64u32,
+                        (1u64 << ((bits - 1u32) as u64)) <= q;
+            } else {
+                assert(exp0 == 30u16 && sig0 == 2047u64 && s64 == 30u64);
+                lemma_div_mod_pow2_u64(q, s64);
+                assert(spec_pow2(30nat) == 1_073_741_824int) by {
+                    lemma_pow2_shift_u64(30u64);
+                    assert((1u64 << 30u64) == 1_073_741_824u64) by (bit_vector);
+                };
+                assert((2047u64 & 1u64) == 1u64) by (bit_vector);
+                assert(one_sh as int == 1_073_741_824int && half as int == 536_870_912int);
+                assert((q as int) == (sig0 as int) * 1_073_741_824int + (rem as int)) by {
+                    assert(rem == (q & sub(1u64 << s64, 1u64)));
+                };
+                assert(2int * (q as int) + (if inexact { 1int } else { 0int }) >= 4_396_972_769_280int);
+            }
             assert((res & 0x8000u16) == sign
                 && (res & 0x7FFFu16) == 0x7C00u16
                 && (res & 0x03FFu16) == 0u16) by (bit_vector)
@@ -1720,76 +1787,15 @@ pub fn round_q_to_f16(neg: bool, q: u64, inexact: bool) -> (res: u16)
         }
         return res;
     }
-
-    let shift: u32 = bits - 11u32;
-    let s64: u64 = shift as u64;
-    let one_sh: u64 = 1u64 << s64;
-    proof {
-        assert(one_sh >= 2u64) by (bit_vector)
-            requires
-                1u64 <= s64,
-                s64 <= 30u64,
-                one_sh == (1u64 << s64);
-    }
-    let mut sig: u64 = q >> s64;
-    let half: u64 = 1u64 << ((shift - 1u32) as u64);
-    let rem: u64 = q & (one_sh - 1u64);
-    proof {
-        lemma_pow2_shift_u64(s64);
-        lemma_pow2_shift_u64((shift - 1u32) as u64);
-        lemma_div_mod_pow2_u64(q, s64);
-        assert(1024u64 <= sig && sig <= 2047u64
-            && half * 2u64 == one_sh
-            && half <= (1u64 << 29u64)) by (bit_vector)
-            requires
-                12u32 <= bits,
-                bits <= 41u32,
-                s64 == ((bits - 11u32) as u64),
-                (1u64 << ((bits - 1u32) as u64)) <= q,
-                q < (1u64 << (bits as u64)),
-                sig == (q >> s64),
-                one_sh == (1u64 << s64),
-                half == (1u64 << ((bits - 12u32) as u64));
-        assert((half as int) * 2int == spec_pow2(s64 as nat));
-    }
-    let sig0 = sig;
-    let exp0 = exp;
-    let round_up = rem > half || (rem == half && (inexact || (sig & 1u64) != 0u64));
-    if round_up {
-        sig = sig + 1u64;
-        if sig == 2048u64 {
-            sig = 1024u64;
-            exp = exp + 1u32;
-            if exp >= 31u32 {
-                let res = sign | 0x7C00u16;
-                proof {
-                    assert(exp0 == 30u32 && sig0 == 2047u64 && s64 == 30u64);
-                    assert(spec_pow2(30nat) == 1_073_741_824int) by {
-                        lemma_pow2_shift_u64(30u64);
-                        assert((1u64 << 30u64) == 1_073_741_824u64) by (bit_vector);
-                    };
-                    assert((2047u64 & 1u64) != 0u64) by (bit_vector);
-                    assert(one_sh as int == 1_073_741_824int && half as int == 536_870_912int);
-                    assert(2int * (q as int) + (if inexact { 1int } else { 0int }) >= 4_396_972_769_280int);
-                    assert((res & 0x8000u16) == sign
-                        && (res & 0x7FFFu16) == 0x7C00u16
-                        && (res & 0x03FFu16) == 0u16) by (bit_vector)
-                        requires
-                            sign == (if neg { 0x8000u16 } else { 0u16 }),
-                            res == (sign | 0x7C00u16);
-                }
-                return res;
-            }
-        }
-    }
-    let exp16: u16 = exp as u16;
+    let exp16: u16 = exp;
     proof {
         assert((sig & 0x03FFu64) <= 0x03FFu64) by (bit_vector);
     }
     let frac16: u16 = (sig & 0x03FFu64) as u16;
-    let mag: u16 = (exp16 << 10u16) | frac16;
-    let res: u16 = sign | mag;
+    let res: u16 = sign | (exp16 << 10u16) | frac16;
+    let ghost mag: u16 = (exp16 << 10u16) | frac16;
     proof {
+        lemma_div_mod_pow2_u64(q, s64);
         assert((res & 0x8000u16) == sign
             && (res & 0x7FFFu16) == mag
             && (res & 0x7C00u16) != 0x7C00u16) by (bit_vector)
@@ -1799,8 +1805,10 @@ pub fn round_q_to_f16(neg: bool, q: u64, inexact: bool) -> (res: u16)
                 exp16 <= 30u16,
                 frac16 <= 0x03FFu16,
                 mag == ((exp16 << 10u16) | frac16),
-                res == (sign | mag);
-        assert((frac16 as u64) == sub(sig, 1024u64) && (sig0 & 1u64) == (sub(sig0, 1024u64) & 1u64)) by (bit_vector)
+                res == ((sign | (exp16 << 10u16)) | frac16);
+        assert((frac16 as u64) == sub(sig, 1024u64)
+            && (sig0 & 1u64) == (sub(sig0, 1024u64) & 1u64)
+            && ((sig0 & 1u64) == 0u64 || (sig0 & 1u64) == 1u64)) by (bit_vector)
             requires
                 1024u64 <= sig,
                 sig <= 2047u64,
@@ -1809,22 +1817,21 @@ pub fn round_q_to_f16(neg: bool, q: u64, inexact: bool) -> (res: u16)
                 frac16 == ((sig & 0x03FFu64) as u16);
         lemma_f16_mag_fields(exp16, frac16);
         lemma_pow2_positive(exp0 as nat);
-        // Also prove x2 < 4_396_972_769_280 (no overflow since we did not return Inf).
         assert(spec_pow2(30nat) == 1_073_741_824int) by {
             lemma_pow2_shift_u64(30u64);
             assert((1u64 << 30u64) == 1_073_741_824u64) by (bit_vector);
         };
-        if exp0 < 30u32 {
+        if exp0 < 30u16 {
             assert(q < (1u64 << 40u64)) by (bit_vector)
                 requires
                     bits <= 40u32,
                     q < (1u64 << (bits as u64));
             assert((1u64 << 40u64) == 1_099_511_627_776u64) by (bit_vector);
         } else {
-            assert(exp0 == 30u32 && s64 == 30u64);
+            assert(exp0 == 30u16 && s64 == 30u64);
             assert(one_sh as int == 1_073_741_824int && half as int == 536_870_912int);
             if sig0 == 2047u64 {
-                assert((2047u64 & 1u64) != 0u64) by (bit_vector);
+                assert((2047u64 & 1u64) == 1u64) by (bit_vector);
                 assert(!round_up);
                 assert(rem < half);
             }
@@ -1849,7 +1856,7 @@ pub fn round_q_to_f16(neg: bool, q: u64, inexact: bool) -> (res: u16)
                     requires p == 2int * spec_pow2((exp16 - 1u16) as nat);
             }
             if round_up {
-                assert((frac16 & 1u16) == 0u16 <==> (sig0 & 1u64) != 0u64) by (bit_vector)
+                assert((frac16 & 1u16) == 0u16 <==> (sig0 & 1u64) == 1u64) by (bit_vector)
                     requires
                         1024u64 <= sig0,
                         sig0 < 2047u64,
@@ -1874,13 +1881,17 @@ pub fn round_q_to_f16(neg: bool, q: u64, inexact: bool) -> (res: u16)
                     };
                     assert(lo2 == 4092int && cur2 == 4096int);
                 } else {
-                    assert(s0_i == 1024int && cur2 == 2048int * p && lo2 == 2047int * p);
+                    assert(s0_i == 1024int);
+                    assert(spec_f16_val_2p25((mag - 1u16) as u16) == 2047int * spec_pow2((exp16 - 1u16) as nat));
+                    assert(cur2 == 2048int * p) by (nonlinear_arith)
+                        requires cur2 == 2int * (1024int * p);
+                    assert(lo2 == 2047int * p);
                 }
                 assert(x2 >= cur2 && lo2 < cur2);
             }
         } else {
             // Carried from sig0 == 2047 at exp0 to sig == 1024 (frac == 0) at exp == exp0 + 1.
-            assert(exp16 == (exp0 + 1u32) as u16 && frac16 == 0u16 && sig0 == 2047u64);
+            assert(exp16 == (exp0 + 1u16) as u16 && frac16 == 0u16 && sig0 == 2047u64);
             assert(spec_pow2(exp16 as nat) == 2int * p);
             assert((frac16 & 1u16) == 0u16) by (bit_vector) requires frac16 == 0u16;
             assert(2int * (1024int * (2int * p)) == 2int * (2047int * p) + 2int * p
@@ -1892,84 +1903,105 @@ pub fn round_q_to_f16(neg: bool, q: u64, inexact: bool) -> (res: u16)
     res
 }
 
-/// Verified mirror of `round_q_to_f8e4m3fn`: panic-free, canonical, and mathematically optimal
+/// Verified mirror of `round_scaled_to_f8e4m3fn`: panic-free, canonical, and mathematically optimal
 /// OCP FP8 E4M3FN round-to-nearest-ties-to-even for all `(neg, q, inexact)`.
-pub fn round_q_to_f8e4m3fn(neg: bool, q: u64, inexact: bool) -> (res: u8)
+pub fn round_scaled_to_f8e4m3fn(neg: bool, q: u64, inexact: bool) -> (res: u8)
     ensures
         res == spec_canonical_f8(res),
         spec_is_rne_f8(neg, q, inexact, res),
 {
     let sign: u8 = if neg { 0x80u8 } else { 0u8 };
-    if q < 16u64 {
+    if q == 0u64 {
         proof {
-            assert((q >> 1u64) < 8u64) by (bit_vector) requires q < 16u64;
+            assert((sign & 0x80u8) == sign
+                && (sign & 0x7Fu8) == 0u8) by (bit_vector)
+                requires sign == (if neg { 0x80u8 } else { 0u8 });
+            assert(((0u8 >> 3u8) & 0x0Fu8) == 0u8 && (0u8 & 0x07u8) == 0u8
+                && ((1u8 >> 3u8) & 0x0Fu8) == 0u8 && (1u8 & 0x07u8) == 1u8) by (bit_vector);
         }
-        let mut mant: u8 = (q >> 1u64) as u8;
-        let odd_q: bool = (q & 1u64) != 0u64;
-        let odd_m: bool = (mant & 1u8) != 0u8;
+        return sign;
+    }
+    let bits: u32 = bit_width_u64(q);
+    let msb: u32 = bits - 1u32;
+    if msb < 4u32 {
         proof {
-            assert(mant <= 7u8
-                && q == 2u64 * (mant as u64) + (if odd_q { 1u64 } else { 0u64 })) by (bit_vector)
+            assert(q < 16u64 && (q >> 1u64) < 8u64) by (bit_vector)
+                requires
+                    1u32 <= bits,
+                    bits <= 4u32,
+                    q < (1u64 << (bits as u64));
+        }
+        let mut mant: u64 = q >> 1u64;
+        let half_bit: u64 = q & 1u64;
+        proof {
+            assert(mant <= 7u64
+                && q == 2u64 * mant + half_bit
+                && (half_bit == 0u64 || half_bit == 1u64)) by (bit_vector)
                 requires
                     q < 16u64,
-                    mant == ((q >> 1u64) as u8),
-                    odd_q == ((q & 1u64) != 0u64);
+                    mant == (q >> 1u64),
+                    half_bit == (q & 1u64);
         }
         let mant0 = mant;
-        let round_up = odd_q && (inexact || odd_m);
+        let round_up = half_bit == 1u64 && (inexact || (mant & 1u64) == 1u64);
         if round_up {
-            mant = mant + 1u8;
+            mant = mant + 1u64;
         }
-        let res = sign | mant;
+        let mant8: u8 = mant as u8;
+        let res = sign | mant8;
         proof {
+            assert((mant8 & 1u8) == ((mant & 1u64) as u8)
+                && ((mant0 & 1u64) == 0u64 || (mant0 & 1u64) == 1u64)) by (bit_vector)
+                requires mant <= 8u64, mant8 == (mant as u8);
             if round_up && !inexact {
-                assert((mant & 1u8) == 0u8) by (bit_vector)
-                    requires mant0 <= 7u8, (mant0 & 1u8) != 0u8, mant == ((mant0 + 1u8) as u8);
+                assert((mant8 & 1u8) == 0u8) by (bit_vector)
+                    requires mant0 <= 7u64, (mant0 & 1u64) == 1u64, mant8 == ((mant0 + 1u64) as u8);
             }
             assert((res & 0x80u8) == sign
-                && (res & 0x7Fu8) == mant
+                && (res & 0x7Fu8) == mant8
                 && (res & 0x7Fu8) != 0x7Fu8) by (bit_vector)
                 requires
                     sign == (if neg { 0x80u8 } else { 0u8 }),
-                    mant <= 8u8,
-                    res == (sign | mant);
-            if mant == 8u8 {
-                assert(((mant >> 3u8) & 0x0Fu8) == 1u8
-                    && (mant & 0x07u8) == 0u8
-                    && (mant & 1u8) == 0u8) by (bit_vector)
-                    requires mant == 8u8;
-                let prev = (mant - 1u8) as u8;
-                let next = (mant + 1u8) as u8;
+                    mant <= 8u64,
+                    mant8 == (mant as u8),
+                    res == (sign | mant8);
+            if mant8 == 8u8 {
+                assert(((mant8 >> 3u8) & 0x0Fu8) == 1u8
+                    && (mant8 & 0x07u8) == 0u8
+                    && (mant8 & 1u8) == 0u8) by (bit_vector)
+                    requires mant8 == 8u8;
+                let prev = (mant8 - 1u8) as u8;
+                let next = (mant8 + 1u8) as u8;
                 assert(((prev >> 3u8) & 0x0Fu8) == 0u8
                     && (prev & 0x07u8) == 7u8
                     && next == ((1u8 << 3u8) | 1u8)) by (bit_vector)
-                    requires mant == 8u8, prev == ((mant - 1u8) as u8), next == ((mant + 1u8) as u8);
+                    requires mant8 == 8u8, prev == ((mant8 - 1u8) as u8), next == ((mant8 + 1u8) as u8);
                 lemma_f8_mag_fields(1u8, 1u8);
                 assert(spec_pow2(0nat) == 1int);
                 assert(spec_pow2(1nat) == 2int);
-                assert(spec_f8_val_2p10(mant) == 16int);
+                assert(spec_f8_val_2p10(mant8) == 16int);
                 assert(spec_f8_val_2p10(prev) == 14int);
                 assert(spec_f8_val_2p10(next) == 18int);
             } else {
-                assert(((mant >> 3u8) & 0x0Fu8) == 0u8
-                    && (mant & 0x07u8) == mant) by (bit_vector)
-                    requires mant <= 7u8;
-                if mant > 0u8 {
-                    let prev = (mant - 1u8) as u8;
+                assert(((mant8 >> 3u8) & 0x0Fu8) == 0u8
+                    && (mant8 & 0x07u8) == mant8) by (bit_vector)
+                    requires mant8 <= 7u8;
+                if mant8 > 0u8 {
+                    let prev = (mant8 - 1u8) as u8;
                     assert(((prev >> 3u8) & 0x0Fu8) == 0u8
                         && (prev & 0x07u8) == prev) by (bit_vector)
-                        requires prev == ((mant - 1u8) as u8), mant <= 7u8, mant > 0u8;
+                        requires prev == ((mant8 - 1u8) as u8), mant8 <= 7u8, mant8 > 0u8;
                 }
-                let next = (mant + 1u8) as u8;
-                if mant < 7u8 {
+                let next = (mant8 + 1u8) as u8;
+                if mant8 < 7u8 {
                     assert(((next >> 3u8) & 0x0Fu8) == 0u8
                         && (next & 0x07u8) == next) by (bit_vector)
-                        requires next == ((mant + 1u8) as u8), mant < 7u8;
+                        requires next == ((mant8 + 1u8) as u8), mant8 < 7u8;
                 } else {
                     assert(next == 8u8
                         && ((next >> 3u8) & 0x0Fu8) == 1u8
                         && (next & 0x07u8) == 0u8) by (bit_vector)
-                        requires next == ((mant + 1u8) as u8), mant == 7u8;
+                        requires next == ((mant8 + 1u8) as u8), mant8 == 7u8;
                     assert(spec_pow2(0nat) == 1int);
                     assert(spec_pow2(1nat) == 2int);
                     assert(spec_f8_val_2p10(next) == 16int);
@@ -1979,55 +2011,32 @@ pub fn round_q_to_f8e4m3fn(neg: bool, q: u64, inexact: bool) -> (res: u8)
         return res;
     }
 
-    let bits: u32 = bit_width_u64(q);
-    proof {
-        assert((1u64 << 4u64) == 16u64) by (bit_vector);
-        assert(bits >= 5u32) by (bit_vector)
-            requires
-                q >= 16u64,
-                1u32 <= bits,
-                bits <= 64u32,
-                bits < 64u32 ==> q < (1u64 << (bits as u64));
-    }
-    let mut exp: u32 = bits - 4u32;
-    if exp >= 16u32 {
-        proof {
-            assert((1u64 << 19u64) == 524_288u64) by (bit_vector);
-            assert(q >= (1u64 << 19u64)) by (bit_vector)
-                requires
-                    bits >= 20u32,
-                    bits <= 64u32,
-                    (1u64 << ((bits - 1u32) as u64)) <= q;
-        }
-        return 0x7Fu8;
-    }
-
-    let shift: u32 = bits - 4u32;
+    let shift: u32 = msb - 3u32;
+    let mut exp: u8 = (msb - 3u32) as u8;
     let s64: u64 = shift as u64;
     let one_sh: u64 = 1u64 << s64;
     proof {
         assert(one_sh >= 2u64) by (bit_vector)
             requires
                 1u64 <= s64,
-                s64 <= 15u64,
+                s64 <= 60u64,
                 one_sh == (1u64 << s64);
     }
     let mut sig: u64 = q >> s64;
-    let half: u64 = 1u64 << ((shift - 1u32) as u64);
     let rem: u64 = q & (one_sh - 1u64);
+    let half: u64 = 1u64 << ((shift - 1u32) as u64);
     proof {
         lemma_pow2_shift_u64(s64);
         lemma_pow2_shift_u64((shift - 1u32) as u64);
-        lemma_div_mod_pow2_u64(q, s64);
         assert(8u64 <= sig && sig <= 15u64
             && half * 2u64 == one_sh
-            && half <= (1u64 << 14u64)) by (bit_vector)
+            && half <= (1u64 << 59u64)) by (bit_vector)
             requires
                 5u32 <= bits,
-                bits <= 19u32,
+                bits <= 64u32,
                 s64 == ((bits - 4u32) as u64),
                 (1u64 << ((bits - 1u32) as u64)) <= q,
-                q < (1u64 << (bits as u64)),
+                bits < 64u32 ==> q < (1u64 << (bits as u64)),
                 sig == (q >> s64),
                 one_sh == (1u64 << s64),
                 half == (1u64 << ((bits - 5u32) as u64));
@@ -2035,47 +2044,62 @@ pub fn round_q_to_f8e4m3fn(neg: bool, q: u64, inexact: bool) -> (res: u8)
     }
     let sig0 = sig;
     let exp0 = exp;
-    let round_up = rem > half || (rem == half && (inexact || (sig & 1u64) != 0u64));
+    let round_up = rem > half || (rem == half && (inexact || (sig & 1u64) == 1u64));
     if round_up {
         sig = sig + 1u64;
         if sig == 16u64 {
             sig = 8u64;
-            exp = exp + 1u32;
+            exp = exp + 1u8;
         }
     }
-    if exp >= 16u32 || (exp == 15u32 && sig == 15u64) {
+    if exp >= 16u8 || (exp == 15u8 && (sig & 0x07u64) == 7u64) {
         proof {
-            assert(spec_pow2(15nat) == 32_768int) by {
-                lemma_pow2_shift_u64(15u64);
-                assert((1u64 << 15u64) == 32_768u64) by (bit_vector);
-            };
-            assert(s64 == 15u64);
-            assert(one_sh as int == 32_768int && half as int == 16_384int);
-            assert((q as int) == (sig0 as int) * 32_768int + (rem as int)) by {
-                assert(spec_pow2(s64 as nat) == 32_768int);
-                assert(rem == (q & sub(1u64 << s64, 1u64)));
-            };
-            if exp0 == 15u32 && sig0 == 14u64 {
-                assert((14u64 & 1u64) == 0u64) by (bit_vector);
-                // round_up is true with even sig0 == 14, so rem > half || (rem == half && inexact).
-                assert(2int * (q as int) + (if inexact { 1int } else { 0int }) > 950_272int);
+            assert((8u64 & 0x07u64) == 0u64) by (bit_vector);
+            if exp0 >= 16u8 {
+                assert((1u64 << 19u64) == 524_288u64) by (bit_vector);
+                assert(q >= (1u64 << 19u64)) by (bit_vector)
+                    requires
+                        bits >= 20u32,
+                        bits <= 64u32,
+                        (1u64 << ((bits - 1u32) as u64)) <= q;
             } else {
-                assert(exp0 == 15u32 && sig0 == 15u64);
-                assert(2int * (q as int) + (if inexact { 1int } else { 0int }) > 950_272int);
+                assert(exp0 == 15u8 && s64 == 15u64);
+                lemma_div_mod_pow2_u64(q, s64);
+                assert(spec_pow2(15nat) == 32_768int) by {
+                    lemma_pow2_shift_u64(15u64);
+                    assert((1u64 << 15u64) == 32_768u64) by (bit_vector);
+                };
+                assert(one_sh as int == 32_768int && half as int == 16_384int);
+                assert((q as int) == (sig0 as int) * 32_768int + (rem as int)) by {
+                    assert(spec_pow2(s64 as nat) == 32_768int);
+                    assert(rem == (q & sub(1u64 << s64, 1u64)));
+                };
+                assert((sig & 0x07u64) == 7u64 ==> sig == 15u64) by (bit_vector)
+                    requires 8u64 <= sig, sig <= 15u64;
+                if sig0 == 14u64 {
+                    assert((14u64 & 1u64) == 0u64) by (bit_vector);
+                    assert(2int * (q as int) + (if inexact { 1int } else { 0int }) > 950_272int);
+                } else {
+                    assert(sig0 == 15u64);
+                    assert(2int * (q as int) + (if inexact { 1int } else { 0int }) > 950_272int);
+                }
             }
         }
         return 0x7Fu8;
     }
 
-    let exp8: u8 = exp as u8;
+    let exp8: u8 = exp;
     proof {
         assert((sig & 0x07u64) <= 7u64) by (bit_vector);
     }
     let frac8: u8 = (sig & 0x07u64) as u8;
-    let mag: u8 = (exp8 << 3u8) | frac8;
-    let res: u8 = sign | mag;
+    let res: u8 = sign | (exp8 << 3u8) | frac8;
+    let ghost mag: u8 = (exp8 << 3u8) | frac8;
     proof {
-        assert((frac8 as u64) == sub(sig, 8u64) && (sig0 & 1u64) == (sub(sig0, 8u64) & 1u64)) by (bit_vector)
+        lemma_div_mod_pow2_u64(q, s64);
+        assert((frac8 as u64) == sub(sig, 8u64)
+            && (sig0 & 1u64) == (sub(sig0, 8u64) & 1u64)
+            && ((sig0 & 1u64) == 0u64 || (sig0 & 1u64) == 1u64)) by (bit_vector)
             requires
                 8u64 <= sig,
                 sig <= 15u64,
@@ -2092,21 +2116,21 @@ pub fn round_q_to_f8e4m3fn(neg: bool, q: u64, inexact: bool) -> (res: u8)
                 frac8 <= 7u8,
                 !(exp8 == 15u8 && frac8 == 7u8),
                 mag == ((exp8 << 3u8) | frac8),
-                res == (sign | mag);
+                res == ((sign | (exp8 << 3u8)) | frac8);
         lemma_f8_mag_fields(exp8, frac8);
         lemma_pow2_positive(exp0 as nat);
         assert(spec_pow2(15nat) == 32_768int) by {
             lemma_pow2_shift_u64(15u64);
             assert((1u64 << 15u64) == 32_768u64) by (bit_vector);
         };
-        if exp0 < 15u32 {
+        if exp0 < 15u8 {
             assert(q < (1u64 << 18u64)) by (bit_vector)
                 requires
                     bits <= 18u32,
                     q < (1u64 << (bits as u64));
             assert((1u64 << 18u64) == 262_144u64) by (bit_vector);
         } else {
-            assert(exp0 == 15u32 && s64 == 15u64);
+            assert(exp0 == 15u8 && s64 == 15u64);
             assert(one_sh as int == 32_768int && half as int == 16_384int);
             assert(sig0 <= 14u64);
             if sig0 == 14u64 {
@@ -2134,7 +2158,7 @@ pub fn round_q_to_f8e4m3fn(neg: bool, q: u64, inexact: bool) -> (res: u8)
                     requires p == 2int * spec_pow2((exp8 - 1u8) as nat);
             }
             if round_up {
-                assert((frac8 & 1u8) == 0u8 <==> (sig0 & 1u64) != 0u64) by (bit_vector)
+                assert((frac8 & 1u8) == 0u8 <==> (sig0 & 1u64) == 1u64) by (bit_vector)
                     requires
                         8u64 <= sig0,
                         sig0 < 15u64,
@@ -2164,7 +2188,7 @@ pub fn round_q_to_f8e4m3fn(neg: bool, q: u64, inexact: bool) -> (res: u8)
                 assert(x2 >= cur2 && lo2 < cur2);
             }
         } else {
-            assert(exp8 == (exp0 + 1u32) as u8 && frac8 == 0u8 && sig0 == 15u64);
+            assert(exp8 == (exp0 + 1u8) as u8 && frac8 == 0u8 && sig0 == 15u64);
             assert(spec_pow2(exp8 as nat) == 2int * p);
             assert((frac8 & 1u8) == 0u8) by (bit_vector) requires frac8 == 0u8;
             assert(2int * (8int * (2int * p)) == 2int * (15int * p) + 2int * p
@@ -2258,9 +2282,9 @@ proof fn lemma_f8_val_mono(a: u8, b: u8)
     }
 }
 
-/// Machine-checked single-rounding witnesses for `parse_f16_literal` and `parse_f8_literal`:
-/// confirms that the exact scaled-decimal-to-`(q, inexact)` step followed by `round_q_to_f16` /
-/// `round_q_to_f8e4m3fn` produces `0x3C01` for `1.0004882812500000001f16`, `0x6801` (`2050.0`)
+/// Machine-checked single-rounding witnesses for `parse_small_float`:
+/// confirms that the exact scaled-decimal-to-`(q, inexact)` step followed by `round_scaled_to_f16` /
+/// `round_scaled_to_f8e4m3fn` produces `0x3C01` for `1.0004882812500000001f16`, `0x6801` (`2050.0`)
 /// for `2049.000000000000227373675443232059478759765625f16`, and `0x39` for `1.0625000000000000001f8`.
 pub fn prove_single_rounding_witnesses() {
     let five25: u128 = 298_023_223_876_953_125u128;
@@ -2270,19 +2294,19 @@ pub fn prove_single_rounding_witnesses() {
     let s1: u128 = 10_004_882_812_500_000_001_000_000u128;
     let q1: u64 = (s1 / five25) as u64;
     let inexact1: bool = (s1 % five25) != 0u128;
-    let r1: u16 = round_q_to_f16(false, q1, inexact1);
+    let r1: u16 = round_scaled_to_f16(false, q1, inexact1);
 
     // 2049 + 2^-42 -> scaled = 2049 * 10^25 + 2_273_736_754_432, sticky = true
     let s2: u128 = 20_490_000_000_000_002_273_736_754_432u128;
     let q2: u64 = (s2 / five25) as u64;
     let inexact2: bool = (s2 % five25) != 0u128 || true;
-    let r2: u16 = round_q_to_f16(false, q2, inexact2);
+    let r2: u16 = round_scaled_to_f16(false, q2, inexact2);
 
     // 1.0625000000000000001f8 -> scaled = 10_625_000_000, sticky = true
     let s3: u128 = 10_625_000_000u128;
     let q3: u64 = (s3 / five10) as u64;
     let inexact3: bool = (s3 % five10) != 0u128 || true;
-    let r3: u8 = round_q_to_f8e4m3fn(false, q3, inexact3);
+    let r3: u8 = round_scaled_to_f8e4m3fn(false, q3, inexact3);
 
     proof {
         assert(q1 == 33_570_816u64 && inexact1);
