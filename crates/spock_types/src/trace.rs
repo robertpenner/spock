@@ -1631,11 +1631,9 @@ mod tests {
     }
 
     #[test]
-    fn characterization_seen_json_double_rounds_f16_and_f8_decimal_midpoints() {
+    fn seen_json_single_rounds_f16_and_f8_decimal_midpoints() {
         // f16 witness: 1.0004882812500000001 = 1 + 2^-11 + 10^-19 > midpoint(0x3C00, 0x3C01).
-        // Follow-up fix contract: direct decimal-to-f16 RNE yields 0x3C01.
-        // Today seen_json routes through serde_json::Number::as_f64() -> FloatVal::from_f64,
-        // double-rounding down to 0x3C00.
+        // Direct decimal-to-f16 RNE yields 0x3C01 (fixed upstream in #62 / #66).
         let f16_prog = load_float_program("f16", "0.0f16");
         let f16_ev = trace_json_event(
             &f16_prog,
@@ -1645,11 +1643,10 @@ mod tests {
             true,
         )
         .expect("f16 JSON number parses");
-        assert_eq!(extract_x(&f16_ev), FloatVal::from_bits(FloatType::F16, 0x3C00));
+        assert_eq!(extract_x(&f16_ev), FloatVal::from_bits(FloatType::F16, 0x3C01));
 
         // f8 (OCP E4M3FN) witness: 1.0625000000000000001 = 1 + 2^-4 + 10^-19 > midpoint(0x38, 0x39).
-        // Follow-up fix contract: direct decimal-to-f8 RNE yields 0x39.
-        // Today seen_json routes through f64 and double-rounds down to 0x38.
+        // Direct decimal-to-f8 RNE yields 0x39 (fixed upstream in #62 / #66).
         let f8_prog = load_float_program("f8", "0.0f8");
         let f8_ev = trace_json_event(
             &f8_prog,
@@ -1659,6 +1656,6 @@ mod tests {
             true,
         )
         .expect("f8 JSON number parses");
-        assert_eq!(extract_x(&f8_ev), FloatVal::from_bits(FloatType::F8, 0x38));
+        assert_eq!(extract_x(&f8_ev), FloatVal::from_bits(FloatType::F8, 0x39));
     }
 }
