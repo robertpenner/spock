@@ -6807,8 +6807,39 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let (eb, sb) = fp_dims(ft)?;
                 Ok(format!("(_ -oo {eb} {sb})"))
             }
-            F::ToBits | F::FromBits(_) | F::ToInt => Err(EncodeError::new(
-                "SMT does not support float bit-reinterpretation or float-to-Int truncation yet",
+            F::ToInt => {
+                let a = self.expr(&args[0])?;
+                let Type::Float(ft) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
+                let (eb, sb) = fp_dims(ft)?;
+                let x = self.enc.fresh("f2i_x");
+                match ft {
+                    FT::F16 => {
+                        self.emit_eval_check(
+                            "cannot convert non-finite float to Int",
+                            format!("(let (({x} {a})) (and (not (fp.isNaN {x})) (not (fp.isInfinite {x}))))"),
+                        );
+                    }
+                    FT::F32 | FT::F64 => {
+                        // Exact VM condition (`spock_engine/src/float.rs`): `f.is_finite()` and
+                        // `f.trunc() >= i64::MIN (-2^63) && f.trunc() < 2^63`. Both -2^63 and +2^63
+                        // are exact in f32 and f64, and `fp.geq`/`fp.lt` are false for NaN.
+                        self.emit_eval_check(
+                            "float-to-Int conversion requires a finite value in i64 range",
+                            format!(
+                                "(let (({x} {a})) (and (fp.geq {x} ((_ to_fp {eb} {sb}) RNE (- 9223372036854775808.0))) (fp.lt {x} ((_ to_fp {eb} {sb}) RNE 9223372036854775808.0))))"
+                            ),
+                        );
+                    }
+                    FT::F8 => unreachable!("fp_dims rejects F8"),
+                }
+                let v = self.enc.fresh("f2i");
+                let two_64: u128 = 1u128 << 64;
+                Ok(format!(
+                    "(let (({v} ((_ fp.to_sbv 64) RTZ {a}))) (ite (= ((_ extract 63 63) {v}) (_ bv1 1)) (- (bv2nat {v}) {two_64}) (bv2nat {v})))"
+                ))
+            }
+            F::ToBits | F::FromBits(_) => Err(EncodeError::new(
+                "SMT does not support float bit-reinterpretation yet",
                 Some(span),
             )),
         }

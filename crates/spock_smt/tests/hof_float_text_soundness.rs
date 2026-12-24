@@ -537,3 +537,125 @@ model m { init = State::init; next = State::next; invariants = [State::ok]; dead
         "expected clean Error for f8 in check_symbolic, got {sr:?}"
     );
 }
+
+#[test]
+fn float_to_int_matches_engine_in_prove_and_symbolic() {
+    // 1. Concrete truncation semantics across positive, negative, sub-unit, -0.0, f16, f32, f64, and i64::MIN.
+    let concrete = r#"
+struct State { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int }
+impl State {
+    action init() -> State {
+        State {
+            a: (3.7).to_int(),
+            b: (-3.7).to_int(),
+            c: (-0.9).to_int(),
+            d: (-0.0).to_int(),
+            e: (12.75f16).to_int(),
+            f: (-12.75f32).to_int(),
+            g: (-9223372036854775808.0).to_int(),
+        }
+    }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool {
+        self.a == 3
+            && self.b == -3
+            && self.c == 0
+            && self.d == 0
+            && self.e == 12
+            && self.f == -12
+            && self.g == -9223372036854775807 - 1
+    }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#;
+    let p_concrete = load(concrete);
+    assert!(matches!(check(&p_concrete, &Options::default()).outcome, Outcome::Ok));
+    for s in solvers() {
+        assert_eq!(prove_with(&p_concrete, s), ProveOutcome::Proved, "concrete prove solver={s:?}");
+        assert_eq!(symbolic_with(&p_concrete, s), SymbolicOutcome::Ok, "concrete sym solver={s:?}");
+    }
+
+    // 2. Symbolic f64 .to_int() inside inductive invariant and transition.
+    let symbolic = r#"
+struct State { x: f64, n: Int }
+impl State {
+    action init() -> State { State { x: 0.5, n: 0 } }
+    action next(self) -> State {
+        require self.x < 5.0;
+        let nx: f64 = self.x + 1.0;
+        State { x: nx, n: nx.to_int() }
+    }
+    fn bounded(self) -> Bool {
+        self.x >= 0.0 && self.x <= 6.0 && self.n >= 0 && self.n <= 6
+    }
+}
+model m { init = State::init; next = State::next; invariants = [State::bounded]; deadlock = false; }
+"#;
+    let p_sym = load(symbolic);
+    assert!(matches!(check(&p_sym, &Options::default()).outcome, Outcome::Ok));
+    for s in solvers() {
+        assert_eq!(prove_with(&p_sym, s), ProveOutcome::Proved, "symbolic prove solver={s:?}");
+        assert_eq!(symbolic_with(&p_sym, s), SymbolicOutcome::Ok, "symbolic bmc solver={s:?}");
+    }
+
+    // 2b. Mutation control: negative symbolic truncation + refuting a false invariant.
+    let neg_bug = r#"
+struct State { x: f64, n: Int }
+impl State {
+    action init() -> State { State { x: -1.75, n: (-1.75).to_int() } }
+    action next(self) -> State {
+        require self.x > -4.0;
+        let nx: f64 = self.x - 1.0;
+        State { x: nx, n: nx.to_int() }
+    }
+    fn too_high(self) -> Bool { self.n >= -1 }
+}
+model m { init = State::init; next = State::next; invariants = [State::too_high]; deadlock = false; }
+"#;
+    let p_neg_bug = load(neg_bug);
+    for s in solvers() {
+        assert!(
+            matches!(prove_with(&p_neg_bug, s), ProveOutcome::Failed { .. }),
+            "neg_bug prove must fail solver={s:?}"
+        );
+        assert!(
+            matches!(symbolic_with(&p_neg_bug, s), SymbolicOutcome::InvariantViolated { .. }),
+            "neg_bug sym must violate solver={s:?}"
+        );
+    }
+
+    // 3. Out-of-range (+2^63), NaN, and Infinity must fail evaluation check in prove and symbolic (matching VM).
+    for (label, expr) in [
+        ("overflow_pos", "(9223372036854775808.0).to_int()"),
+        ("nan", "f64::nan().to_int()"),
+        ("inf", "f64::inf().to_int()"),
+        ("neg_inf", "f64::neg_inf().to_int()"),
+    ] {
+        let bad = format!(
+            r#"
+struct State {{ n: Int }}
+impl State {{
+    action init() -> State {{ State {{ n: {expr} }} }}
+    action next(self) -> State {{ self }}
+    fn ok(self) -> Bool {{ true }}
+}}
+model m {{ init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }}
+"#
+        );
+        let p_bad = load(&bad);
+        assert!(
+            matches!(check(&p_bad, &Options::default()).outcome, Outcome::Error { .. }),
+            "{label}: engine must error"
+        );
+        for s in solvers() {
+            assert!(
+                matches!(prove_with(&p_bad, s), ProveOutcome::Failed { .. }),
+                "{label}: prove must fail eval check for solver={s:?}"
+            );
+            assert!(
+                matches!(symbolic_with(&p_bad, s), SymbolicOutcome::Error { .. }),
+                "{label}: symbolic must error for solver={s:?}"
+            );
+        }
+    }
+}

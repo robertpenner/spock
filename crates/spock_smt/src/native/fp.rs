@@ -1652,6 +1652,127 @@ pub fn blast_bv_to_fp(
     mk_ite_vec(is_zero, &z_p, &finite, true_lit, sink)
 }
 
+/// Barrel left shift returning `bits << shift` (shifts in zeros when `shift >= len`).
+fn barrel_lshl(bits: &[Lit], shift: &[Lit], true_lit: Lit, sink: &mut dyn BvSink) -> Vec<Lit> {
+    let w = bits.len();
+    let mut cur = bits.to_vec();
+    let max_k = (usize::BITS - w.leading_zeros()) as usize;
+    for (i, &sh_bit) in shift.iter().enumerate() {
+        if i < max_k {
+            let d = 1usize << i;
+            if d < w {
+                let mut next = Vec::with_capacity(w);
+                for j in 0..w {
+                    let shifted_in = if j >= d { cur[j - d] } else { true_lit.not() };
+                    next.push(BvBlaster::mk_ite(sh_bit, shifted_in, cur[j], true_lit, sink));
+                }
+                cur = next;
+                continue;
+            }
+        }
+        for b in &mut cur {
+            *b = BvBlaster::mk_ite(sh_bit, true_lit.not(), *b, true_lit, sink);
+        }
+    }
+    cur
+}
+
+/// Converts `FloatingPoint(eb, sb)` into a signed (`signed == true`) or unsigned bit-vector of
+/// width `out_w` under rounding mode `rm` (`fp.to_sbv` / `fp.to_ubv`).
+///
+/// Per SMT-LIB2 FloatingPoint semantics, out-of-range, infinite, and NaN inputs yield an
+/// unspecified bit-vector (encoded as fresh unconstrained bits).
+#[allow(clippy::too_many_arguments)]
+pub fn blast_fp_to_bv(
+    a: &[Lit],
+    eb: u32,
+    sb: u32,
+    rm: RoundingMode,
+    out_w: u32,
+    signed: bool,
+    true_lit: Lit,
+    sink: &mut dyn BvSink,
+) -> Vec<Lit> {
+    if let Some(ca) = try_const_bits(a, true_lit) {
+        if let Some(res) = eval_fp_to_bv(rm, &ca, eb, sb, out_w, signed) {
+            return BvBlaster::const_bits(&res, out_w, true_lit);
+        }
+        return (0..out_w).map(|_| Lit::pos(sink.fresh_var())).collect();
+    }
+
+    let ew = (eb + 4).max(12) as usize;
+    let u = unpack_fp(a, eb, sb, ew, true_lit, sink);
+    let mag_w = (out_w as usize).max(sb as usize) + 1;
+
+    let frac_bits_bv =
+        BvBlaster::const_bits(&BigInt::from_i128((sb - 1) as i128), ew as u32, true_lit);
+    let is_small = BvBlaster::blast_slt(&u.exp, &frac_bits_bv, true_lit, sink);
+
+    // Case A (`exp < sb - 1`): shift right by `(sb - 1) - exp` and round magnitude per `rm`.
+    let mut ext_sig = vec![true_lit.not(), true_lit.not()];
+    ext_sig.extend_from_slice(&u.sig);
+    let sh_r = bv_sub(&frac_bits_bv, &u.exp, true_lit, sink);
+    let (shifted, rshr_sticky) = barrel_rshr_sticky(&ext_sig, &sh_r, true_lit, sink);
+    let int_part = &shifted[2..];
+    let guard = shifted[1];
+    let round_b = shifted[0];
+    let sticky = BvBlaster::mk_or(round_b, rshr_sticky, true_lit, sink);
+    let lsb = int_part[0];
+    let inexact = BvBlaster::mk_or(guard, sticky, true_lit, sink);
+    let round_up = match rm {
+        RoundingMode::Rne => {
+            let ls = BvBlaster::mk_or(lsb, sticky, true_lit, sink);
+            BvBlaster::mk_and(guard, ls, true_lit, sink)
+        }
+        RoundingMode::Rna => guard,
+        RoundingMode::Rtp => BvBlaster::mk_and(u.sign.not(), inexact, true_lit, sink),
+        RoundingMode::Rtn => BvBlaster::mk_and(u.sign, inexact, true_lit, sink),
+        RoundingMode::Rtz => true_lit.not(),
+    };
+    let int_ext = zext(int_part, mag_w, true_lit);
+    let zero_mag = vec![true_lit.not(); mag_w];
+    let (mag_small, _) = BvBlaster::blast_add_carry(&int_ext, &zero_mag, round_up, true_lit, sink);
+
+    // Case B (`exp >= sb - 1`): exact integer, shift left by `exp - (sb - 1)`.
+    let sh_l = bv_sub(&u.exp, &frac_bits_bv, true_lit, sink);
+    let sig_ext = zext(&u.sig, mag_w, true_lit);
+    let mag_large = barrel_lshl(&sig_ext, &sh_l, true_lit, sink);
+
+    let mag_nonzero = mk_ite_vec(is_small, &mag_small, &mag_large, true_lit, sink);
+    let mag = mk_ite_vec(u.is_zero, &zero_mag, &mag_nonzero, true_lit, sink);
+
+    // Range check: finite, exponent < out_w, and rounded integer inside [min_v, max_v].
+    let is_finite = BvBlaster::mk_or(u.is_nan, u.is_inf, true_lit, sink).not();
+    let out_w_bv = BvBlaster::const_bits(&BigInt::from_i128(out_w as i128), ew as u32, true_lit);
+    let exp_lt_out_w = BvBlaster::blast_slt(&u.exp, &out_w_bv, true_lit, sink);
+    let exp_ok = BvBlaster::mk_or(u.is_zero, exp_lt_out_w, true_lit, sink);
+
+    let mag_ok = if signed {
+        let half = pow2(out_w - 1);
+        let max_pos = BvBlaster::const_bits(&half.sub_ref(&BigInt::ONE), mag_w as u32, true_lit);
+        let max_neg = BvBlaster::const_bits(&half, mag_w as u32, true_lit);
+        let limit = mk_ite_vec(u.sign, &max_neg, &max_pos, true_lit, sink);
+        BvBlaster::blast_ult(&limit, &mag, true_lit, sink).not()
+    } else {
+        let mag_is_zero = mk_or_all(&mag, true_lit, sink).not();
+        let max_u =
+            BvBlaster::const_bits(&pow2(out_w).sub_ref(&BigInt::ONE), mag_w as u32, true_lit);
+        let mag_le_max = BvBlaster::blast_ult(&max_u, &mag, true_lit, sink).not();
+        BvBlaster::mk_ite(u.sign, mag_is_zero, mag_le_max, true_lit, sink)
+    };
+    let in_range = mk_and_all(&[is_finite, exp_ok, mag_ok], true_lit, sink);
+
+    let mag_trunc = &mag[..out_w as usize];
+    let valid_res = if signed {
+        let neg_trunc = bv_neg(mag_trunc, true_lit, sink);
+        mk_ite_vec(u.sign, &neg_trunc, mag_trunc, true_lit, sink)
+    } else {
+        mag_trunc.to_vec()
+    };
+    let undef: Vec<Lit> = (0..out_w).map(|_| Lit::pos(sink.fresh_var())).collect();
+    mk_ite_vec(in_range, &valid_res, &undef, true_lit, sink)
+}
+
 /// Checks whether a `TermId` contains any `FloatingPoint` sort or term.
 pub fn term_has_fp(arena: &TermArena, root: TermId) -> bool {
     let mut stack = vec![root];

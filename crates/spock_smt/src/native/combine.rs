@@ -1531,13 +1531,26 @@ impl CombinedTheory {
                     }
                 }
             }
-            Term::FpToBv { .. } => {
-                self.note_unsupported("fp.to_bv");
-                let mut out = Vec::with_capacity(width as usize);
-                for _ in 0..width {
-                    let v = sink.fresh_var();
-                    self.ensure_hook_slot(v);
-                    out.push(Lit::pos(v));
+            Term::FpToBv { rm, arg, width: out_w, signed } => {
+                let Sort::FloatingPoint { eb, sb } = *self.arena.sort(self.arena.term_sort(arg))
+                else {
+                    unreachable!("FpToBv arg must have FloatingPoint sort");
+                };
+                let arg_bits = self.blast_bv(arg, sink);
+                let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                let out = crate::native::fp::blast_fp_to_bv(
+                    &arg_bits,
+                    eb,
+                    sb,
+                    rm,
+                    out_w,
+                    signed,
+                    self.true_lit,
+                    &mut adapter,
+                );
+                let max_v = adapter.max_var;
+                if max_v > 0 {
+                    self.ensure_hook_slot(max_v);
                 }
                 out
             }
