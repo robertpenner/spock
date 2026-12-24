@@ -4,6 +4,10 @@
 //! `--json` keeps each engine's actual report as JSON lines. `trace` never grades
 //! conformance by model expectations.
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod cloud_cmd;
 mod cloud_node;
 mod config;
