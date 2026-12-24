@@ -47,7 +47,7 @@ export {
   formatReportFailure,
   formatReportSummary,
 } from "./runner.js";
-export { SKIP, isPlainObject, sanitizeState, sanitizeValue } from "./sanitize.js";
+export { SKIP, floatValue, isFloatValue, isPlainObject, sanitizeState, sanitizeValue } from "./sanitize.js";
 export {
   createTrace,
   isRecorder,
@@ -73,6 +73,7 @@ export {
   type EventSourceLike,
   type ExpectOptions,
   type FindBinaryOptions,
+  type FloatValue,
   type LogRecord,
   type MatchedStep,
   type OtelProcessorOptions,

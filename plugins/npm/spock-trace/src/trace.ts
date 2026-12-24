@@ -1,4 +1,4 @@
-import { isPlainObject } from "./sanitize.js";
+import { floatValue, isFloatValue, isPlainObject } from "./sanitize.js";
 import type { Recorder, Trace, TraceArgs, TraceInput, TraceLine, TraceState } from "./types.js";
 
 function cloneAndValidate(value: unknown, path: string, seen: Set<object>): unknown {
@@ -6,6 +6,12 @@ function cloneAndValidate(value: unknown, path: string, seen: Set<object>): unkn
     throw new TypeError(
       `spock-trace: ${path} is undefined (JSON.stringify would drop it and spock trace treats missing fields as wildcards)`,
     );
+  }
+  if (isFloatValue(value)) {
+    if (Number.isNaN(value.value)) return "NaN";
+    if (value.value === Infinity) return "Infinity";
+    if (value.value === -Infinity) return "-Infinity";
+    return floatValue(value.value);
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
@@ -115,6 +121,13 @@ export function stringifyJson(value: unknown): string {
     if (t === "string") return JSON.stringify(v);
     if (t === "bigint") {
       throw new TypeError("Do not know how to serialize a BigInt");
+    }
+    if (isFloatValue(v)) {
+      if (Number.isNaN(v.value)) return '"NaN"';
+      if (v.value === Infinity) return '"Infinity"';
+      if (v.value === -Infinity) return '"-Infinity"';
+      if (Object.is(v.value, -0)) return "-0";
+      return String(v.value);
     }
     if (t !== "object") return undefined;
     const obj = v as Record<string, unknown>;

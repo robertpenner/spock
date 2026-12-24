@@ -1,3 +1,15 @@
+/**
+ * Explicit marker for a floating-point (`f64`/`f32`/`f16`/`f8`) trace value.
+ *
+ * Plain JS `number` values with `Number.isInteger(v) && !Number.isSafeInteger(v)`
+ * (for example `1e20` or `2 ** 53`) are rejected by default so `Int` fields cannot
+ * silently lose precision. Wrapping a value with {@link floatValue} opts into
+ * float serialization while keeping that safeguard intact for plain numbers.
+ */
+export type FloatValue = Readonly<{
+  readonly value: number;
+}>;
+
 /** A partial or complete snapshot of the spec's `State` fields. */
 export type TraceState = Readonly<Record<string, unknown>>;
 

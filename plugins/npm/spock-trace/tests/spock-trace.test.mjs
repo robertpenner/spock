@@ -17,7 +17,9 @@ import {
   createRecorder,
   createTrace,
   expectConforms,
+  floatValue,
   formatReportSummary,
+  isFloatValue,
   runDrive,
   sanitizeState,
 } from "../dist/esm/index.js";
@@ -540,5 +542,61 @@ describe("spock-trace", () => {
 
     const response = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     assert.ok(Object.is(response.state.x, -0));
+  });
+
+  test("floatValue opts into finite f64 values >= 2^53 while keeping Int safeguards for plain numbers", () => {
+    const big = floatValue(1e20);
+    assert.equal(isFloatValue(big), true);
+    assert.equal(isFloatValue(1e20), false);
+    assert.throws(() => floatValue(/** @type {any} */ ("1e20")), TypeError);
+
+    // Plain large integer-valued floats still throw RangeError
+    assert.throws(() => createTrace({ x: 1e20 }), RangeError);
+    assert.throws(() => createTrace({ x: 2 ** 53 }), RangeError);
+
+    // Opt-in floatValue passes through createTrace, args, and toNdjson
+    const trace = createTrace({
+      huge: floatValue(1e20),
+      negHuge: floatValue(-1e20),
+      boundary: floatValue(2 ** 53),
+      max: floatValue(Number.MAX_VALUE),
+      negZero: floatValue(-0),
+      nan: floatValue(Number.NaN),
+      inf: floatValue(Infinity),
+      negInf: floatValue(-Infinity),
+    }).step("scale", { x: floatValue(1e20) }, [floatValue(2 ** 53)]);
+
+    const [initLine, stepLine] = trace
+      .toNdjson()
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+
+    assert.equal(initLine.state.huge, 1e20);
+    assert.equal(initLine.state.negHuge, -1e20);
+    assert.equal(initLine.state.boundary, 2 ** 53);
+    assert.equal(initLine.state.max, Number.MAX_VALUE);
+    assert.ok(Object.is(initLine.state.negZero, -0));
+    assert.equal(initLine.state.nan, "NaN");
+    assert.equal(initLine.state.inf, "Infinity");
+    assert.equal(initLine.state.negInf, "-Infinity");
+    assert.equal(stepLine.state.x, 1e20);
+    assert.equal(stepLine.args[0], 2 ** 53);
+
+    // Also works through createRecorder / sanitizeState
+    const rec = createRecorder();
+    const emitter = new EventEmitter();
+    rec.observeEmitter(emitter, ["step"]);
+    emitter.emit("step", { x: floatValue(1e20), y: floatValue(-0) });
+    const recLine = JSON.parse(rec.trace.toNdjson().trim());
+    assert.equal(recLine.state.x, 1e20);
+    assert.ok(Object.is(recLine.state.y, -0));
+    assert.throws(() => emitter.emit("step", { x: 1e20 }), RangeError);
+
+    // And through DstEmitter
+    const dstLines = [];
+    const dst = new DstEmitter((line) => dstLines.push(line));
+    dst.init({ x: floatValue(1e20) });
+    assert.equal(JSON.parse(dstLines[0]).state.x, 1e20);
   });
 });

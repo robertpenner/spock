@@ -1,7 +1,33 @@
-import type { TraceState } from "./types.js";
+import type { FloatValue, TraceState } from "./types.js";
 
 /** Sentinel returned when a runtime value cannot be represented as clean Spock JSON. */
 export const SKIP: unique symbol = Symbol("spock.skip");
+
+const FLOAT_VALUE_BRAND: unique symbol = Symbol.for("spock-trace.floatValue") as never;
+
+/**
+ * Mark a JavaScript `number` as an explicit floating-point trace value (`f64`/`f32`/`f16`/`f8`).
+ *
+ * Allows finite large magnitudes (`|x| >= 2^53`, e.g. `1e20`, `Number.MAX_VALUE`), signed zero (`-0`),
+ * and special floats (`NaN`, `Infinity`, `-Infinity`) to be recorded without relaxing the
+ * `Number.isSafeInteger` safeguard for plain numbers.
+ */
+export function floatValue(value: number): FloatValue {
+  if (typeof value !== "number") {
+    throw new TypeError(`spock-trace: floatValue expects a number, got ${typeof value}`);
+  }
+  return Object.freeze({ [FLOAT_VALUE_BRAND]: true, value }) as FloatValue;
+}
+
+/** Type guard for a {@link FloatValue} created by {@link floatValue}. */
+export function isFloatValue(value: unknown): value is FloatValue {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    FLOAT_VALUE_BRAND in value &&
+    typeof (value as { value?: unknown }).value === "number"
+  );
+}
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -28,6 +54,12 @@ export function sanitizeValue(value: unknown, seen: Set<object> = new Set()): un
     if (value === Infinity) return "Infinity";
     if (value === -Infinity) return "-Infinity";
     return value;
+  }
+  if (isFloatValue(value)) {
+    if (Number.isNaN(value.value)) return "NaN";
+    if (value.value === Infinity) return "Infinity";
+    if (value.value === -Infinity) return "-Infinity";
+    return floatValue(value.value);
   }
   if (typeof value === "bigint") {
     const asNum = Number(value);
