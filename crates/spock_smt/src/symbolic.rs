@@ -5,6 +5,7 @@
 //! depth `0..=depth` so any violation found is guaranteed to be a shortest counterexample.
 
 use crate::source::Source;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashSet;
@@ -37,6 +38,12 @@ pub struct SymbolicOptions {
     pub timeout: Duration,
     /// Record SMT-LIB2 transcript.
     pub dump_smt: bool,
+    /// Disable the on-disk per-VC lemma cache (`symbolic_lemmas_v1`).
+    #[serde(default)]
+    pub no_cache: bool,
+    /// Override the on-disk cache directory (`<cache_dir>/smt`).
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for SymbolicOptions {
@@ -46,6 +53,8 @@ impl Default for SymbolicOptions {
             depth: 10,
             timeout: Duration::from_secs(30),
             dump_smt: false,
+            no_cache: false,
+            cache_dir: None,
         }
     }
 }
@@ -241,8 +250,8 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
     // Snapshot the validated preamble + assumptions for depth-independent 1-step lemma proofs.
     let preamble_with_assumptions: String = base_script.as_str().to_owned();
     let vc_cache = VcCache::open_with(
-        options.dump_smt,
-        None,
+        options.dump_smt || options.no_cache,
+        options.cache_dir.as_deref(),
         options.solver,
         !enc.abstract_sorts.is_empty(),
         &preamble_with_assumptions,

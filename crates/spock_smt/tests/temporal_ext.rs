@@ -39,7 +39,14 @@ fn load_model(src: &str, model: Option<&str>, abstract_consts: bool) -> Program 
 }
 
 fn sym_opts(solver: Solver, depth: usize) -> SymbolicOptions {
-    SymbolicOptions { solver, depth, timeout: Duration::from_secs(15), dump_smt: false }
+    SymbolicOptions {
+        solver,
+        depth,
+        timeout: Duration::from_secs(15),
+        dump_smt: false,
+        no_cache: true,
+        cache_dir: None,
+    }
 }
 
 fn prove_opts(solver: Solver) -> ProveOptions {

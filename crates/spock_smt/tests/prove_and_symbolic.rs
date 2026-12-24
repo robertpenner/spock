@@ -3054,6 +3054,52 @@ fn audit15_part6_p1_p_filtered_comp_binders_and_p2_u_symbolic_step_choose() {
 }
 
 #[test]
+fn symbolic_cache_options_isolation() {
+    let tmp =
+        std::env::temp_dir().join(format!("spock-smt-symbolic-cache-opts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action start() -> State { State { x: 0 } }
+            action step(self) -> State { State { x: self.x + 1 } }
+            fn nonneg(self) -> Bool { self.x >= 0 }
+        }
+        model m {
+            init = State::start;
+            next = State::step;
+            invariants = [State::nonneg];
+            deadlock = false;
+        }
+    "#;
+    let prog = load_inline(src, Some("m"));
+    let r1 = check_symbolic(
+        &prog,
+        &SymbolicOptions {
+            depth: 2,
+            no_cache: true,
+            cache_dir: Some(tmp.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(r1.outcome, SymbolicOutcome::Ok, "no_cache must succeed: {r1:#?}");
+    assert!(!tmp.join("smt").exists(), "no_cache must not create smt cache dir");
+
+    let r2 = check_symbolic(
+        &prog,
+        &SymbolicOptions {
+            depth: 2,
+            no_cache: false,
+            cache_dir: Some(tmp.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(r2.outcome, SymbolicOutcome::Ok, "cache_dir must succeed: {r2:#?}");
+    assert!(tmp.join("smt/v1/store").is_file(), "cache_dir must populate smt/v1/store");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn audit_16_p2w_p2x_p3_regressions() {
     use spock_ir::Value;
     use spock_smt::Solver;

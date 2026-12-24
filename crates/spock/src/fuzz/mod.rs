@@ -1359,6 +1359,8 @@ fn check_program_differentially(
                 depth: args.smt_depth,
                 timeout: Duration::from_secs(10),
                 dump_smt: false,
+                no_cache: true,
+                cache_dir: None,
             };
             let smt_res =
                 catch_unwind(AssertUnwindSafe(|| spock_smt::check_symbolic(program, &smt_opts)));
