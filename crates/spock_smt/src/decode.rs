@@ -88,15 +88,19 @@ pub(crate) fn decode_state_with_card(
     };
     let mut decoded_fields = Vec::with_capacity(fields.len());
     for ((field, sexp), q) in fields.iter().zip(expanded.iter()).zip(queries.iter()) {
-        decoded_fields.push(dec.value(sexp, field.ty, Some(q))?);
+        decoded_fields.push(
+            dec.value(sexp, field.ty, Some(q))
+                .map_err(|e| format!("field `{}`: {e}", field.name))?,
+        );
     }
     let mut decoded_args = Vec::with_capacity(args.len());
-    for (((_, ty, _), sexp), q) in args
+    for (((arg_name, ty, _), sexp), q) in args
         .iter()
         .zip(expanded[fields.len()..const_query_start].iter())
         .zip(queries[fields.len()..const_query_start].iter())
     {
-        decoded_args.push(dec.value(sexp, *ty, Some(q))?);
+        decoded_args
+            .push(dec.value(sexp, *ty, Some(q)).map_err(|e| format!("arg `{arg_name}`: {e}"))?);
     }
     Ok(DecodedState { action, args: decoded_args, fields: decoded_fields })
 }
@@ -1559,27 +1563,38 @@ fn collect_abstract_atoms(
     }
 }
 
-fn parse_rational(sexp: &Sexp) -> Result<spock_ir::Rational, String> {
+fn parse_big_rational(sexp: &Sexp) -> Result<crate::native::rational::BigRat, String> {
+    use crate::native::rational::BigRat;
     if let Some(atom) = sexp.as_atom() {
-        return spock_ir::Rational::parse_decimal(atom)
-            .ok_or_else(|| format!("expected Rational from solver, got {atom}"));
+        return BigRat::parse_decimal(atom)
+            .map_err(|_| format!("expected Rational from solver, got {atom}"));
     }
     if let Some(items) = sexp.as_list() {
         if items.len() == 2 && items[0].as_atom() == Some("-") {
-            let inner = parse_rational(&items[1])?;
-            return inner
-                .checked_neg()
-                .ok_or_else(|| "rational negation overflow from solver".into());
+            return Ok(parse_big_rational(&items[1])?.negate());
         }
         if items.len() == 3 && items[0].as_atom() == Some("/") {
-            let num = parse_rational(&items[1])?;
-            let den = parse_rational(&items[2])?;
-            return num
-                .checked_div(den)
-                .ok_or_else(|| "invalid rational quotient from solver".into());
+            let num = parse_big_rational(&items[1])?;
+            let den = parse_big_rational(&items[2])?;
+            if den.is_zero() {
+                return Err("invalid rational quotient from solver: division by zero".into());
+            }
+            return Ok(num.div_ref(&den));
         }
     }
     Err(format!("expected Rational from solver, got {sexp:?}"))
+}
+
+fn parse_rational(sexp: &Sexp) -> Result<spock_ir::Rational, String> {
+    let big = parse_big_rational(sexp)?;
+    let Some(num) = big.num().to_i64() else {
+        return Err(format!("rational witness `{big}` exceeds 64-bit Rational range"));
+    };
+    let Some(den) = big.den().to_i64() else {
+        return Err(format!("rational witness `{big}` exceeds 64-bit Rational range"));
+    };
+    spock_ir::Rational::new(i128::from(num), i128::from(den))
+        .ok_or_else(|| format!("rational witness `{big}` exceeds 64-bit Rational range"))
 }
 
 fn array_const_default(sexp: &Sexp) -> Option<&Sexp> {
@@ -1649,4 +1664,50 @@ fn parse_int_interval_lambda(sexp: &Sexp) -> Option<(i64, i64)> {
         }
     }
     Some((lo?, hi?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_one(src: &str) -> Sexp {
+        crate::sexp::parse_one(src).expect("valid sexp").0
+    }
+
+    #[test]
+    fn parse_rational_handles_i64_min_and_unreduced_quotients() {
+        // `i64::MIN` arrives from SMT-LIB2 as `(- 9223372036854775808.0)`, whose inner atom
+        // exceeds `i64::MAX` even though the negated value fits in `spock_ir::Rational`.
+        assert_eq!(
+            parse_rational(&parse_one("(- 9223372036854775808.0)")).unwrap(),
+            spock_ir::Rational::from_i64(i64::MIN)
+        );
+        // Unreduced quotient whose numerator and denominator exceed `i64::MAX` before GCD.
+        assert_eq!(
+            parse_rational(&parse_one("(/ 18446744073709551616.0 36893488147419103232.0)"))
+                .unwrap(),
+            spock_ir::Rational::new(1, 2).unwrap()
+        );
+        assert_eq!(
+            parse_rational(&parse_one("(- (/ 18446744073709551616.0 2.0))")).unwrap(),
+            spock_ir::Rational::from_i64(i64::MIN)
+        );
+        assert_eq!(
+            parse_rational(&parse_one("(/ (- 18446744073709551614.0) 2.0)")).unwrap(),
+            spock_ir::Rational::from_i64(-i64::MAX)
+        );
+    }
+
+    #[test]
+    fn parse_rational_reports_unrepresentable_reduced_witness() {
+        let err = parse_rational(&parse_one("(/ 1.0 9223372036854775808.0)")).unwrap_err();
+        assert!(err.contains("1/9223372036854775808"), "{err}");
+        assert!(err.contains("64-bit Rational"), "{err}");
+
+        let err_neg = parse_rational(&parse_one("(- 9223372036854775809.0)")).unwrap_err();
+        assert!(err_neg.contains("-9223372036854775809"), "{err_neg}");
+
+        let err_zero = parse_rational(&parse_one("(/ 1.0 0.0)")).unwrap_err();
+        assert!(err_zero.contains("division by zero"), "{err_zero}");
+    }
 }

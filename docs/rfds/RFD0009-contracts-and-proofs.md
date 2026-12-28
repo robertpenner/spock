@@ -397,6 +397,19 @@ well-definedness checks everywhere. `Nat` is likewise unbounded here, with a non
 predicate; each `Int`-to-`Nat` conversion is a `negative Nat` well-definedness obligation,
 not a hypothesis added to `next` ([RFD0018](RFD0018-natural-numbers.md)).
 
+#### Rational semantics (`Rational`)
+
+Mirroring `Int`, `spock prove` and `spock check --symbolic` interpret `Rational` in states,
+actions, and predicates as unbounded mathematical rationals in linear real arithmetic
+(SMT-LIB2 `Real`, rejecting nonlinear `x * y` and variable division `x / y` as outside the
+linear fragment). Explicit-state `spock check` enforces signed 64-bit reduced numerator and
+denominator bounds (`i64`), and concrete `const` definitions still check 64-bit rational
+overflow in SMT. When an SMT counterexample witness has a reduced numerator or denominator
+outside `i64` (such as `1 / 2^63` after 63 halvings from `1`), decoding cannot represent that
+state in runtime 64-bit `Rational` values; `spock` preserves any representable states (the
+prefix of a symbolic trace or the representable side of a CTI) and reports the unrepresentable
+witness explicitly in the output.
+
 #### Decidability and `unknown` diagnostics
 
 Following Ivy [S4, S5], `spock_smt` checks whether each VC lies in the decidable
