@@ -1787,8 +1787,7 @@ mod tests {
         // silently dropping the sign and returning +1.0f64 (0x3ff0_0000_0000_0000).
         let bad_sign = parse_sexp("(fp #b10 #b01111111111 #x0000000000000)");
         assert_eq!(
-            parse_float(&bad_sign, FloatType::F64)
-                .expect("today multi-bit sign silently succeeds"),
+            parse_float(&bad_sign, FloatType::F64).expect("today multi-bit sign silently succeeds"),
             FloatVal::from_bits(FloatType::F64, 0x3ff0_0000_0000_0000)
         );
     }
@@ -1876,10 +1875,7 @@ mod tests {
                     );
                     let vals = session.get_values(&["x".to_owned()]).expect("get-value");
                     let decoded = parse_float(&vals[0], ft).unwrap_or_else(|e| {
-                        panic!(
-                            "solver={solver:?} ft={ft} case={name} emitted {:?}: {e}",
-                            vals[0]
-                        )
+                        panic!("solver={solver:?} ft={ft} case={name} emitted {:?}: {e}", vals[0])
                     });
                     if expected.is_nan() {
                         assert!(

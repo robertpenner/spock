@@ -828,7 +828,10 @@ model m { init = State::init; next = State::next; invariants = [State::matches_b
     let false_real_identity_src = exact_bits_src
         .replace("self.result.total_eq(1.0000000000000004)", "self.result == self.scroll_left");
     let p_false = load(&false_real_identity_src);
-    assert!(matches!(check(&p_false, &Options::default()).outcome, Outcome::InvariantViolated { .. }));
+    assert!(matches!(
+        check(&p_false, &Options::default()).outcome,
+        Outcome::InvariantViolated { .. }
+    ));
     for s in solvers() {
         assert!(matches!(prove_with(&p_false, s), ProveOutcome::Failed { .. }), "solver={s:?}");
         assert!(
@@ -914,10 +917,7 @@ model m { init = State::init; next = State::next; invariants = [State::recovered
     }
 
     // Broken mutant that omits finite() recovery clamps +Infinity to MAX_ZOOM (2.0) instead of 1.0.
-    let mutant_src = ok_src.replace(
-        "let f = finite(zoom, 1.0);",
-        "let f = zoom;",
-    );
+    let mutant_src = ok_src.replace("let f = finite(zoom, 1.0);", "let f = zoom;");
     let p_mutant = load(&mutant_src);
     assert!(matches!(
         check(&p_mutant, &Options::default()).outcome,
