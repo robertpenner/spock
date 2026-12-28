@@ -2912,15 +2912,18 @@ impl<'p> Encoder<'p> {
             arg_origins.push((nv == "s_cur" || nv == "s_next").then_some(ValOrigin::StateParam));
             arg_bounds.push(None);
         }
+        let mut arg_consts = vec![None; arg_tok.len()];
         for a in args {
             let p_idx = arg_tok.len();
             let param_ty = ctx.enc.p.fns[fid.index()].locals[p_idx].ty;
             arg_tok.push(ctx.expr_within_ty(a, param_ty));
             arg_origins.push(ctx.val_origin(a));
             arg_bounds.push(ctx.expr_int_bounds(a));
+            arg_consts.push(ctx.eval_const_scalar(a));
             call_args.push(ctx.expr(a)?);
         }
-        let raw_call = ctx.call_fn(fid, call_args, &arg_tok, &arg_origins, &arg_bounds)?;
+        let raw_call =
+            ctx.call_fn(fid, call_args, &arg_tok, &arg_origins, &arg_bounds, &arg_consts)?;
         let call = if negate { format!("(not {raw_call})") } else { raw_call };
         let smt = if binder_sorts.is_empty() {
             call
@@ -4014,6 +4017,342 @@ struct ExprCtx<'a, 'p> {
     typeok_locals: FxHashSet<LocalId>,
     local_bounds: FxHashMap<LocalId, (i64, i64)>,
     origins: FxHashMap<LocalId, ValOrigin>,
+    const_locals: FxHashMap<LocalId, ConstScalar>,
+}
+
+#[derive(Clone, Copy)]
+enum ConstScalar {
+    Bool(bool),
+    Int(i64),
+    Rational(spock_ir::Rational),
+}
+
+fn match_const_pattern(
+    pat: &spock_ir::Pattern,
+    val: ConstScalar,
+    bindings: &mut Vec<(LocalId, ConstScalar)>,
+) -> bool {
+    use spock_ir::Pattern;
+    match (pat, val) {
+        (Pattern::Wild, _) => true,
+        (Pattern::Bind(id), v) => {
+            bindings.push((*id, v));
+            true
+        }
+        (Pattern::Bool(p), ConstScalar::Bool(v)) => *p == v,
+        (Pattern::Int(p), ConstScalar::Int(v)) => *p == v,
+        (Pattern::Rational(p), ConstScalar::Rational(v)) => *p == v,
+        (Pattern::Or(alts), v) => {
+            for alt in alts {
+                let mark = bindings.len();
+                if match_const_pattern(alt, v, bindings) {
+                    return true;
+                }
+                bindings.truncate(mark);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn eval_const_scalar_in(
+    p: &Program,
+    const_ints: &FxHashMap<ConstId, i64>,
+    locals: &FxHashMap<LocalId, ConstScalar>,
+    e: &Expr,
+    depth: u8,
+) -> Option<ConstScalar> {
+    use spock_ir::RationalOp as RO;
+    if depth >= 32 {
+        return None;
+    }
+    match &e.kind {
+        ExprKind::Bool(b) => Some(ConstScalar::Bool(*b)),
+        ExprKind::Int(n) => Some(ConstScalar::Int(*n)),
+        ExprKind::Rational(r) => Some(ConstScalar::Rational(*r)),
+        ExprKind::Local(id) => locals.get(id).copied(),
+        ExprKind::Const(cid) => {
+            if let Some(&n) = const_ints.get(cid) {
+                return Some(ConstScalar::Int(n));
+            }
+            p.consts[cid.index()].value.as_ref().and_then(|v| {
+                eval_const_scalar_in(p, const_ints, &FxHashMap::default(), v, depth + 1)
+            })
+        }
+        ExprKind::Unary(op, x) => {
+            match (op, eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?) {
+                (UnOp::Neg, ConstScalar::Int(n)) => n.checked_neg().map(ConstScalar::Int),
+                (UnOp::Not, ConstScalar::Bool(b)) => Some(ConstScalar::Bool(!b)),
+                _ => None,
+            }
+        }
+        ExprKind::Binary(op, a, b) => match op {
+            BinOp::And => match eval_const_scalar_in(p, const_ints, locals, a, depth + 1)? {
+                ConstScalar::Bool(false) => Some(ConstScalar::Bool(false)),
+                ConstScalar::Bool(true) => {
+                    eval_const_scalar_in(p, const_ints, locals, b, depth + 1)
+                }
+                _ => None,
+            },
+            BinOp::Or => match eval_const_scalar_in(p, const_ints, locals, a, depth + 1)? {
+                ConstScalar::Bool(true) => Some(ConstScalar::Bool(true)),
+                ConstScalar::Bool(false) => {
+                    eval_const_scalar_in(p, const_ints, locals, b, depth + 1)
+                }
+                _ => None,
+            },
+            BinOp::Implies => match eval_const_scalar_in(p, const_ints, locals, a, depth + 1)? {
+                ConstScalar::Bool(false) => Some(ConstScalar::Bool(true)),
+                ConstScalar::Bool(true) => {
+                    eval_const_scalar_in(p, const_ints, locals, b, depth + 1)
+                }
+                _ => None,
+            },
+            _ => {
+                let va = eval_const_scalar_in(p, const_ints, locals, a, depth + 1)?;
+                let vb = eval_const_scalar_in(p, const_ints, locals, b, depth + 1)?;
+                match (op, va, vb) {
+                    (BinOp::Add, ConstScalar::Int(x), ConstScalar::Int(y)) => {
+                        x.checked_add(y).map(ConstScalar::Int)
+                    }
+                    (BinOp::Sub, ConstScalar::Int(x), ConstScalar::Int(y)) => {
+                        x.checked_sub(y).map(ConstScalar::Int)
+                    }
+                    (BinOp::Mul, ConstScalar::Int(x), ConstScalar::Int(y)) => {
+                        x.checked_mul(y).map(ConstScalar::Int)
+                    }
+                    (BinOp::Div, ConstScalar::Int(x), ConstScalar::Int(y)) if y != 0 => {
+                        x.checked_div(y).map(ConstScalar::Int)
+                    }
+                    (BinOp::Rem, ConstScalar::Int(x), ConstScalar::Int(y)) if y != 0 => {
+                        x.checked_rem(y).map(ConstScalar::Int)
+                    }
+                    (BinOp::Eq, ConstScalar::Bool(x), ConstScalar::Bool(y)) => {
+                        Some(ConstScalar::Bool(x == y))
+                    }
+                    (BinOp::Ne, ConstScalar::Bool(x), ConstScalar::Bool(y)) => {
+                        Some(ConstScalar::Bool(x != y))
+                    }
+                    (BinOp::Eq, ConstScalar::Int(x), ConstScalar::Int(y)) => {
+                        Some(ConstScalar::Bool(x == y))
+                    }
+                    (BinOp::Ne, ConstScalar::Int(x), ConstScalar::Int(y)) => {
+                        Some(ConstScalar::Bool(x != y))
+                    }
+                    (BinOp::Eq, ConstScalar::Rational(x), ConstScalar::Rational(y)) => {
+                        Some(ConstScalar::Bool(x == y))
+                    }
+                    (BinOp::Ne, ConstScalar::Rational(x), ConstScalar::Rational(y)) => {
+                        Some(ConstScalar::Bool(x != y))
+                    }
+                    (BinOp::Lt, ConstScalar::Int(x), ConstScalar::Int(y)) => {
+                        Some(ConstScalar::Bool(x < y))
+                    }
+                    (BinOp::Le, ConstScalar::Int(x), ConstScalar::Int(y)) => {
+                        Some(ConstScalar::Bool(x <= y))
+                    }
+                    (BinOp::Gt, ConstScalar::Int(x), ConstScalar::Int(y)) => {
+                        Some(ConstScalar::Bool(x > y))
+                    }
+                    (BinOp::Ge, ConstScalar::Int(x), ConstScalar::Int(y)) => {
+                        Some(ConstScalar::Bool(x >= y))
+                    }
+                    _ => None,
+                }
+            }
+        },
+        ExprKind::If { cond, then, otherwise } => {
+            match eval_const_scalar_in(p, const_ints, locals, cond, depth + 1)? {
+                ConstScalar::Bool(true) => {
+                    eval_const_scalar_in(p, const_ints, locals, then, depth + 1)
+                }
+                ConstScalar::Bool(false) => {
+                    eval_const_scalar_in(p, const_ints, locals, otherwise, depth + 1)
+                }
+                _ => None,
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            let scr = eval_const_scalar_in(p, const_ints, locals, scrutinee, depth + 1)?;
+            for (pat, body) in arms {
+                let mut bindings = Vec::new();
+                if match_const_pattern(pat, scr, &mut bindings) {
+                    if bindings.is_empty() {
+                        return eval_const_scalar_in(p, const_ints, locals, body, depth + 1);
+                    }
+                    let mut inner = locals.clone();
+                    for (id, v) in bindings {
+                        inner.insert(id, v);
+                    }
+                    return eval_const_scalar_in(p, const_ints, &inner, body, depth + 1);
+                }
+            }
+            None
+        }
+        ExprKind::Let { local, value, body } => {
+            let mut inner = locals.clone();
+            match eval_const_scalar_in(p, const_ints, locals, value, depth + 1) {
+                Some(v) => {
+                    inner.insert(*local, v);
+                }
+                None => {
+                    inner.remove(local);
+                }
+            }
+            eval_const_scalar_in(p, const_ints, &inner, body, depth + 1)
+        }
+        ExprKind::Call(fid, args) => {
+            let f = &p.fns[fid.index()];
+            if f.recursive {
+                return None;
+            }
+            let mut callee_locals = FxHashMap::default();
+            for (i, a) in args.iter().enumerate() {
+                if let Some(v) = eval_const_scalar_in(p, const_ints, locals, a, depth + 1) {
+                    callee_locals.insert(LocalId(i as u32), v);
+                }
+            }
+            eval_const_scalar_in(p, const_ints, &callee_locals, &f.body, depth + 1)
+        }
+        ExprKind::Builtin(Builtin::Rational(op), xs) => match (op, xs.as_slice()) {
+            (RO::FromInt, [x]) => {
+                let ConstScalar::Int(n) =
+                    eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?
+                else {
+                    return None;
+                };
+                Some(ConstScalar::Rational(spock_ir::Rational::from_i64(n)))
+            }
+            (RO::New, [n_e, d_e]) => {
+                let ConstScalar::Int(n) =
+                    eval_const_scalar_in(p, const_ints, locals, n_e, depth + 1)?
+                else {
+                    return None;
+                };
+                let ConstScalar::Int(d) =
+                    eval_const_scalar_in(p, const_ints, locals, d_e, depth + 1)?
+                else {
+                    return None;
+                };
+                spock_ir::Rational::new(n as i128, d as i128).map(ConstScalar::Rational)
+            }
+            (RO::Neg, [x]) => {
+                let ConstScalar::Rational(r) =
+                    eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?
+                else {
+                    return None;
+                };
+                r.checked_neg().map(ConstScalar::Rational)
+            }
+            (RO::Abs, [x]) => {
+                let ConstScalar::Rational(r) =
+                    eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?
+                else {
+                    return None;
+                };
+                r.abs().map(ConstScalar::Rational)
+            }
+            (RO::Add | RO::Sub | RO::Mul | RO::Div, [a, b]) => {
+                let ConstScalar::Rational(ra) =
+                    eval_const_scalar_in(p, const_ints, locals, a, depth + 1)?
+                else {
+                    return None;
+                };
+                let ConstScalar::Rational(rb) =
+                    eval_const_scalar_in(p, const_ints, locals, b, depth + 1)?
+                else {
+                    return None;
+                };
+                let res = match op {
+                    RO::Add => ra.checked_add(rb),
+                    RO::Sub => ra.checked_sub(rb),
+                    RO::Mul => ra.checked_mul(rb),
+                    RO::Div => ra.checked_div(rb),
+                    _ => unreachable!(),
+                };
+                res.map(ConstScalar::Rational)
+            }
+            (RO::Lt | RO::Le | RO::Gt | RO::Ge, [a, b]) => {
+                let ConstScalar::Rational(ra) =
+                    eval_const_scalar_in(p, const_ints, locals, a, depth + 1)?
+                else {
+                    return None;
+                };
+                let ConstScalar::Rational(rb) =
+                    eval_const_scalar_in(p, const_ints, locals, b, depth + 1)?
+                else {
+                    return None;
+                };
+                let res = match op {
+                    RO::Lt => ra < rb,
+                    RO::Le => ra <= rb,
+                    RO::Gt => ra > rb,
+                    RO::Ge => ra >= rb,
+                    _ => unreachable!(),
+                };
+                Some(ConstScalar::Bool(res))
+            }
+            (RO::Floor, [x]) => {
+                let ConstScalar::Rational(r) =
+                    eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?
+                else {
+                    return None;
+                };
+                Some(ConstScalar::Int(r.floor()))
+            }
+            (RO::Ceil, [x]) => {
+                let ConstScalar::Rational(r) =
+                    eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?
+                else {
+                    return None;
+                };
+                r.ceil().map(ConstScalar::Int)
+            }
+            (RO::Trunc, [x]) => {
+                let ConstScalar::Rational(r) =
+                    eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?
+                else {
+                    return None;
+                };
+                Some(ConstScalar::Int(r.trunc()))
+            }
+            (RO::Round, [x]) => {
+                let ConstScalar::Rational(r) =
+                    eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?
+                else {
+                    return None;
+                };
+                r.round().map(ConstScalar::Int)
+            }
+            (RO::IsInt, [x]) => {
+                let ConstScalar::Rational(r) =
+                    eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?
+                else {
+                    return None;
+                };
+                Some(ConstScalar::Bool(r.is_int()))
+            }
+            (RO::Num, [x]) => {
+                let ConstScalar::Rational(r) =
+                    eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?
+                else {
+                    return None;
+                };
+                Some(ConstScalar::Int(r.num()))
+            }
+            (RO::Den, [x]) => {
+                let ConstScalar::Rational(r) =
+                    eval_const_scalar_in(p, const_ints, locals, x, depth + 1)?
+                else {
+                    return None;
+                };
+                Some(ConstScalar::Int(r.den()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn initial_state_origins(
@@ -4055,6 +4394,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             typeok_locals: FxHashSet::default(),
             local_bounds: FxHashMap::default(),
             origins,
+            const_locals: FxHashMap::default(),
         }
     }
 
@@ -4082,6 +4422,25 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             typeok_locals: typeok_locals.clone(),
             local_bounds: local_bounds.clone(),
             origins,
+            const_locals: FxHashMap::default(),
+        }
+    }
+
+    fn eval_const_scalar(&self, e: &Expr) -> Option<ConstScalar> {
+        eval_const_scalar_in(self.enc.p, &self.enc.const_ints, &self.const_locals, e, 0)
+    }
+
+    fn eval_const_int(&self, e: &Expr) -> Option<i64> {
+        match self.eval_const_scalar(e) {
+            Some(ConstScalar::Int(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn eval_const_rat(&self, e: &Expr) -> Option<spock_ir::Rational> {
+        match self.eval_const_scalar(e) {
+            Some(ConstScalar::Rational(r)) => Some(r),
+            _ => None,
         }
     }
 
@@ -4848,14 +5207,16 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let mut arg_tok = Vec::with_capacity(args.len());
                 let mut arg_origins = Vec::with_capacity(args.len());
                 let mut arg_bounds = Vec::with_capacity(args.len());
+                let mut arg_consts = Vec::with_capacity(args.len());
                 for (i, a) in args.iter().enumerate() {
                     let param_ty = callee.locals[i].ty;
                     arg_tok.push(self.expr_within_ty(a, param_ty));
                     arg_origins.push(self.val_origin(a));
                     arg_bounds.push(self.expr_int_bounds(a));
+                    arg_consts.push(self.eval_const_scalar(a));
                     evaled.push(self.expr(a)?);
                 }
-                self.call_fn(*fid, evaled, &arg_tok, &arg_origins, &arg_bounds)
+                self.call_fn(*fid, evaled, &arg_tok, &arg_origins, &arg_bounds, &arg_consts)
             }
             ExprKind::If { cond, then, otherwise } => {
                 let c = self.expr(cond)?;
@@ -4869,6 +5230,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(format!("(ite {c} {t} {})", o?))
             }
             ExprKind::Match { scrutinee, arms } => {
+                let scr_const = self.eval_const_scalar(scrutinee);
                 let scr = self.expr(scrutinee)?;
                 let sname = self.enc.fresh("m");
                 self.scope.push(ScopeFrame::Let(sname.clone(), scr.clone()));
@@ -4893,13 +5255,32 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     }
                 }
                 let mut acc = None;
-                for ((_, body), ((cond, reach), arm_env)) in
+                for ((pat, body), ((cond, reach), arm_env)) in
                     arms.iter().zip(arm_conds.into_iter().zip(arm_envs)).rev()
                 {
                     let saved = std::mem::replace(&mut self.env, arm_env);
+                    let mut saved_consts = Vec::new();
+                    if let Some(sv) = scr_const {
+                        let mut bindings = Vec::new();
+                        if match_const_pattern(pat, sv, &mut bindings) {
+                            for (id, v) in bindings {
+                                saved_consts.push((id, self.const_locals.insert(id, v)));
+                            }
+                        }
+                    }
                     self.scope.push(ScopeFrame::Guard(reach));
                     let b = self.expr(body);
                     self.scope.pop();
+                    for (id, prev) in saved_consts.into_iter().rev() {
+                        match prev {
+                            Some(old) => {
+                                self.const_locals.insert(id, old);
+                            }
+                            None => {
+                                self.const_locals.remove(&id);
+                            }
+                        }
+                    }
                     self.env = saved;
                     let b = b?;
                     acc = Some(match acc {
@@ -4917,6 +5298,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let val_typeok = self.expr_within_ty(value, self.locals[local.index()].ty);
                 let val_origin = self.val_origin(value);
                 let val_bounds = self.expr_int_bounds(value);
+                let val_const = self.eval_const_scalar(value);
                 let v = self.expr(value)?;
                 let vname = self.enc.fresh("l");
                 self.scope.push(ScopeFrame::Let(vname.clone(), v.clone()));
@@ -4929,6 +5311,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     Some(b) => self.local_bounds.insert(*local, b),
                     None => self.local_bounds.remove(local),
                 };
+                let prev_const = match val_const {
+                    Some(c) => self.const_locals.insert(*local, c),
+                    None => self.const_locals.remove(local),
+                };
                 let had_tok = if val_typeok {
                     !self.typeok_locals.insert(*local)
                 } else {
@@ -4939,6 +5325,14 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     self.typeok_locals.insert(*local);
                 } else {
                     self.typeok_locals.remove(local);
+                }
+                match prev_const {
+                    Some(c) => {
+                        self.const_locals.insert(*local, c);
+                    }
+                    None => {
+                        self.const_locals.remove(local);
+                    }
                 }
                 match prev_bounds {
                     Some(b) => {
@@ -5990,21 +6384,6 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         Ok(format!("(exists ({}) {})", decls.join(" "), smt_and(&conds)))
     }
 
-    fn eval_const_int(&self, e: &Expr) -> Option<i64> {
-        match &e.kind {
-            ExprKind::Int(n) => Some(*n),
-            ExprKind::Const(id) => self.enc.const_ints.get(id).copied(),
-            ExprKind::Unary(UnOp::Neg, x) => self.eval_const_int(x)?.checked_neg(),
-            ExprKind::Binary(BinOp::Add, a, b) => {
-                self.eval_const_int(a)?.checked_add(self.eval_const_int(b)?)
-            }
-            ExprKind::Binary(BinOp::Sub, a, b) => {
-                self.eval_const_int(a)?.checked_sub(self.eval_const_int(b)?)
-            }
-            _ => None,
-        }
-    }
-
     fn builtin(
         &mut self,
         b: Builtin,
@@ -6674,52 +7053,6 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         span: Span,
     ) -> Result<String, EncodeError> {
         use spock_ir::RationalOp as RO;
-        fn eval_const_int(p: &Program, e: &Expr) -> Option<i64> {
-            match &e.kind {
-                ExprKind::Int(n) => Some(*n),
-                ExprKind::Unary(spock_ir::UnOp::Neg, x) => eval_const_int(p, x)?.checked_neg(),
-                ExprKind::Const(cid) => {
-                    p.consts[cid.index()].value.as_ref().and_then(|v| eval_const_int(p, v))
-                }
-                _ => None,
-            }
-        }
-        fn eval_const_rat(p: &Program, e: &Expr) -> Option<spock_ir::Rational> {
-            match &e.kind {
-                ExprKind::Rational(r) => Some(*r),
-                ExprKind::Const(cid) => {
-                    p.consts[cid.index()].value.as_ref().and_then(|v| eval_const_rat(p, v))
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::FromInt), xs) if xs.len() == 1 => {
-                    Some(spock_ir::Rational::from_i64(eval_const_int(p, &xs[0])?))
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::New), xs) if xs.len() == 2 => {
-                    let n = eval_const_int(p, &xs[0])?;
-                    let d = eval_const_int(p, &xs[1])?;
-                    spock_ir::Rational::new(n as i128, d as i128)
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Neg), xs) if xs.len() == 1 => {
-                    eval_const_rat(p, &xs[0])?.checked_neg()
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Abs), xs) if xs.len() == 1 => {
-                    eval_const_rat(p, &xs[0])?.abs()
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Add), xs) if xs.len() == 2 => {
-                    eval_const_rat(p, &xs[0])?.checked_add(eval_const_rat(p, &xs[1])?)
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Sub), xs) if xs.len() == 2 => {
-                    eval_const_rat(p, &xs[0])?.checked_sub(eval_const_rat(p, &xs[1])?)
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Mul), xs) if xs.len() == 2 => {
-                    eval_const_rat(p, &xs[0])?.checked_mul(eval_const_rat(p, &xs[1])?)
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Div), xs) if xs.len() == 2 => {
-                    eval_const_rat(p, &xs[0])?.checked_div(eval_const_rat(p, &xs[1])?)
-                }
-                _ => None,
-            }
-        }
-        let is_const_rat = |e: &Expr| eval_const_rat(self.enc.p, e);
         let emit_rat_overflow = |this: &mut Self| {
             if this.eval_mode == EvalCheckMode::ConstConcrete {
                 this.emit_eval_check("rational overflow", "false".to_owned());
@@ -6728,7 +7061,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         match op {
             RO::New => {
                 // Keep SMT inside linear LIRA and total (no variable divisor / div-by-zero).
-                let Some(d) = eval_const_int(self.enc.p, &args[1]) else {
+                let checks_before = self.eval_checks.len();
+                let _ = self.expr(&args[1])?;
+                let Some(d) = self.eval_const_int(&args[1]) else {
+                    if self.eval_mode == EvalCheckMode::ConstConcrete
+                        && self.eval_checks.len() > checks_before
+                    {
+                        let _ = self.expr(&args[0])?;
+                        return Ok("0.0".to_owned());
+                    }
                     return Err(EncodeError::new(
                         "SMT requires a constant nonzero denominator in Rational::new",
                         Some(span),
@@ -6737,7 +7078,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 if d == 0 {
                     return Err(EncodeError::new("division by zero in Rational::new", Some(span)));
                 }
-                if let Some(n) = eval_const_int(self.enc.p, &args[0])
+                if let Some(n) = self.eval_const_int(&args[0])
                     && spock_ir::Rational::new(n as i128, d as i128).is_none()
                 {
                     emit_rat_overflow(self);
@@ -6750,7 +7091,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(format!("(to_real {a})"))
             }
             RO::Add | RO::Sub => {
-                if let (Some(ra), Some(rb)) = (is_const_rat(&args[0]), is_const_rat(&args[1])) {
+                if let (Some(ra), Some(rb)) =
+                    (self.eval_const_rat(&args[0]), self.eval_const_rat(&args[1]))
+                {
                     let res = if op == RO::Add { ra.checked_add(rb) } else { ra.checked_sub(rb) };
                     if res.is_none() {
                         emit_rat_overflow(self);
@@ -6765,9 +7108,17 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 // Soundness guard: Q and R are elementarily equivalent for linear arithmetic,
                 // but diverge for nonlinear constraints (e.g. x * x == 2). Require at least one
                 // constant operand so the encoded formula stays strictly inside linear LIRA.
-                let ra = is_const_rat(&args[0]);
-                let rb = is_const_rat(&args[1]);
+                let ra = self.eval_const_rat(&args[0]);
+                let rb = self.eval_const_rat(&args[1]);
+                let checks_before = self.eval_checks.len();
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
                 if ra.is_none() && rb.is_none() {
+                    if self.eval_mode == EvalCheckMode::ConstConcrete
+                        && self.eval_checks.len() > checks_before
+                    {
+                        return Ok("0.0".to_owned());
+                    }
                     return Err(EncodeError::new(
                         "nonlinear Rational multiplication is not supported in SMT (to preserve soundness between Q and R)",
                         Some(span),
@@ -6778,12 +7129,23 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 {
                     emit_rat_overflow(self);
                 }
-                let a = self.expr(&args[0])?;
-                let b = self.expr(&args[1])?;
-                Ok(format!("(* {a} {b})"))
+                match (ra, rb) {
+                    (_, Some(rb)) => Ok(format!("(* {a} {})", smt_rational(rb))),
+                    (Some(ra), None) => Ok(format!("(* {} {b})", smt_rational(ra))),
+                    (None, None) => unreachable!(),
+                }
             }
             RO::Div => {
-                let Some(rhs) = is_const_rat(&args[1]) else {
+                let rhs = self.eval_const_rat(&args[1]);
+                let checks_before = self.eval_checks.len();
+                let a = self.expr(&args[0])?;
+                let _ = self.expr(&args[1])?;
+                let Some(rhs) = rhs else {
+                    if self.eval_mode == EvalCheckMode::ConstConcrete
+                        && self.eval_checks.len() > checks_before
+                    {
+                        return Ok("0.0".to_owned());
+                    }
                     return Err(EncodeError::new(
                         "SMT requires a constant nonzero divisor for Rational division",
                         Some(span),
@@ -6795,17 +7157,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         Some(span),
                     ));
                 }
-                if let Some(ra) = is_const_rat(&args[0])
+                if let Some(ra) = self.eval_const_rat(&args[0])
                     && ra.checked_div(rhs).is_none()
                 {
                     emit_rat_overflow(self);
                 }
-                let a = self.expr(&args[0])?;
-                let b = self.expr(&args[1])?;
-                Ok(format!("(/ {a} {b})"))
+                Ok(format!("(/ {a} {})", smt_rational(rhs)))
             }
             RO::Neg => {
-                if let Some(ra) = is_const_rat(&args[0])
+                if let Some(ra) = self.eval_const_rat(&args[0])
                     && ra.checked_neg().is_none()
                 {
                     emit_rat_overflow(self);
@@ -6814,7 +7174,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(format!("(- {a})"))
             }
             RO::Abs => {
-                if let Some(ra) = is_const_rat(&args[0])
+                if let Some(ra) = self.eval_const_rat(&args[0])
                     && ra.abs().is_none()
                 {
                     emit_rat_overflow(self);
@@ -7580,11 +7940,13 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         let mut arg_tok = Vec::with_capacity(args.len());
         let mut arg_origins = Vec::with_capacity(args.len());
         let mut arg_bounds = Vec::with_capacity(args.len());
+        let mut arg_consts = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             let param_ty = f.locals[i].ty;
             arg_tok.push(self.expr_within_ty(a, param_ty));
             arg_origins.push(self.val_origin(a));
             arg_bounds.push(self.expr_int_bounds(a));
+            arg_consts.push(self.eval_const_scalar(a));
             evaled.push(self.expr(a)?);
         }
         let mut inner_env = FxHashMap::default();
@@ -7592,6 +7954,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         let mut inner_tok = FxHashSet::default();
         let mut inner_origins = FxHashMap::default();
         let mut inner_bounds = FxHashMap::default();
+        let mut inner_consts = FxHashMap::default();
         let mut bindings = Vec::with_capacity(evaled.len());
         for (i, arg) in evaled.into_iter().enumerate() {
             let v = self.enc.fresh("arg");
@@ -7606,6 +7969,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             if let Some(b) = arg_bounds[i] {
                 inner_bounds.insert(LocalId(i as u32), b);
+            }
+            if let Some(c) = arg_consts[i] {
+                inner_consts.insert(LocalId(i as u32), c);
             }
         }
         let mut inner = ExprCtx {
@@ -7624,6 +7990,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             typeok_locals: inner_tok,
             local_bounds: inner_bounds,
             origins: inner_origins,
+            const_locals: inner_consts,
         };
         let body = encode_body(&mut inner, &f.body)?;
         self.skolems.extend(inner.skolems);
@@ -7645,6 +8012,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         arg_typeok: &[bool],
         arg_origins: &[Option<ValOrigin>],
         arg_bounds: &[Option<(i64, i64)>],
+        arg_consts: &[Option<ConstScalar>],
     ) -> Result<String, EncodeError> {
         if self.enc.fn_defined.contains(&fid) {
             return if args.is_empty() {
@@ -7669,6 +8037,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         let mut inner_tok = FxHashSet::default();
         let mut inner_origins = FxHashMap::default();
         let mut inner_bounds = FxHashMap::default();
+        let mut inner_consts = FxHashMap::default();
         let mut bindings = Vec::with_capacity(args.len());
         for (i, arg) in args.into_iter().enumerate() {
             let v = self.enc.fresh("arg");
@@ -7683,6 +8052,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
             if let Some(b) = arg_bounds.get(i).copied().flatten() {
                 inner_bounds.insert(LocalId(i as u32), b);
+            }
+            if let Some(c) = arg_consts.get(i).copied().flatten() {
+                inner_consts.insert(LocalId(i as u32), c);
             }
         }
         let mut inner = ExprCtx {
@@ -7701,6 +8073,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             typeok_locals: inner_tok,
             local_bounds: inner_bounds,
             origins: inner_origins,
+            const_locals: inner_consts,
         };
         let body = inner.expr(&f.body)?;
         self.skolems.extend(inner.skolems);
@@ -9521,15 +9894,17 @@ fn encode_temporal_bool_in_ctx<'a, 'p>(
             let mut arg_tok = vec![true];
             let mut arg_origins = vec![Some(ValOrigin::StateParam)];
             let mut arg_bounds = vec![None];
+            let mut arg_consts = vec![None];
             for a in args {
                 let p_idx = arg_tok.len();
                 let param_ty = ctx.enc.p.fns[fid.index()].locals[p_idx].ty;
                 arg_tok.push(ctx.expr_within_ty(a, param_ty));
                 arg_origins.push(ctx.val_origin(a));
                 arg_bounds.push(ctx.expr_int_bounds(a));
+                arg_consts.push(ctx.eval_const_scalar(a));
                 call_args.push(ctx.expr(a)?);
             }
-            ctx.call_fn(*fid, call_args, &arg_tok, &arg_origins, &arg_bounds)
+            ctx.call_fn(*fid, call_args, &arg_tok, &arg_origins, &arg_bounds, &arg_consts)
         }
         Temporal::Step(fid, args) => {
             if !allow_step {
@@ -9542,15 +9917,17 @@ fn encode_temporal_bool_in_ctx<'a, 'p>(
             let mut arg_tok = vec![true, true];
             let mut arg_origins = vec![Some(ValOrigin::StateParam), Some(ValOrigin::StateParam)];
             let mut arg_bounds = vec![None, None];
+            let mut arg_consts = vec![None, None];
             for a in args {
                 let p_idx = arg_tok.len();
                 let param_ty = ctx.enc.p.fns[fid.index()].locals[p_idx].ty;
                 arg_tok.push(ctx.expr_within_ty(a, param_ty));
                 arg_origins.push(ctx.val_origin(a));
                 arg_bounds.push(ctx.expr_int_bounds(a));
+                arg_consts.push(ctx.eval_const_scalar(a));
                 call_args.push(ctx.expr(a)?);
             }
-            ctx.call_fn(*fid, call_args, &arg_tok, &arg_origins, &arg_bounds)
+            ctx.call_fn(*fid, call_args, &arg_tok, &arg_origins, &arg_bounds, &arg_consts)
         }
         Temporal::Not(a) => {
             let sa = encode_temporal_bool_in_ctx(ctx, a, allow_step)?;
